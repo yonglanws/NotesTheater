@@ -590,7 +590,7 @@ const createRustWsPipeCapture = async ({
   pipeVideoFile, canvas, width, height, fps, videoCodec = "h264", encoder = "auto", crf = 20, preset = "veryfast",
 }) => {
   if (!pipeVideoFile || !GpuYuv420Converter.isSupportedDimensions(width, height)) return null;
-  const gpuYuv = GpuYuv420Converter.tryCreate(width, height, { pboCount: 3 });
+  const gpuYuv = GpuYuv420Converter.tryCreate(width, height, { pboCount: 4 });
   if (!gpuYuv) return null;
   const bridge = await connectRustBridge();
   if (!bridge) {
@@ -626,7 +626,7 @@ const createRustWsPipeCapture = async ({
   const sender = new RawFramePipeSender({
     frameBytes: gpuYuv.frameByteLength,
     headerBytes: 16,
-    maxInFlight: 1,
+    maxInFlight: 2,
     deduplicate: true,
     writeHeader(packetBuf) {
       const dv = new DataView(packetBuf.buffer, packetBuf.byteOffset, 16);
@@ -656,7 +656,8 @@ const createRustWsPipeCapture = async ({
     gpuYuv: true,
     async capture(_index) {
       if (bridge.getError()) throw bridge.getError();
-      const reuse = gpuYuv.pending.length >= gpuYuv.pboCount ? sender.acquireSingle() : null;
+      // enqueueAsync reads the oldest slot back once the ring reaches pboCount (pending sits at pboCount - 1).
+      const reuse = gpuYuv.pending.length + 1 >= gpuYuv.pboCount ? sender.acquireSingle() : null;
       const ready = await gpuYuv.enqueueAsync(canvas, null, reuse);
       if (ready) await sender.pushFrame(ready.data);
       else if (reuse) sender.pool.releaseSingle(reuse);
@@ -688,7 +689,7 @@ const createRustWsPipeCapture = async ({
 
 const createRawHttpPipeCapture = ({ jobId, canvas, width, height }) => {
   if (!GpuYuv420Converter.isSupportedDimensions(width, height)) return null;
-  const gpuYuv = GpuYuv420Converter.tryCreate(width, height, { pboCount: 2 });
+  const gpuYuv = GpuYuv420Converter.tryCreate(width, height, { pboCount: 4 });
   if (!gpuYuv) return null;
   const rawUrl = `/job/${encodeURIComponent(jobId)}/rawframe`;
   const repeatUrl = `/job/${encodeURIComponent(jobId)}/frame-repeat`;
@@ -697,7 +698,7 @@ const createRawHttpPipeCapture = ({ jobId, canvas, width, height }) => {
   const sender = new RawFramePipeSender({
     frameBytes: gpuYuv.frameByteLength,
     headerBytes: 0,
-    maxInFlight: 1,
+    maxInFlight: 2,
     deduplicate: true,
     async sendBatch(payload) {
       if (aborted) return;
@@ -713,7 +714,7 @@ const createRawHttpPipeCapture = ({ jobId, canvas, width, height }) => {
     mode: "raw-http-pipe",
     gpuYuv: true,
     async capture(_index) {
-      const reuse = gpuYuv.pending.length >= gpuYuv.pboCount ? sender.acquireSingle() : null;
+      const reuse = gpuYuv.pending.length + 1 >= gpuYuv.pboCount ? sender.acquireSingle() : null;
       const ready = await gpuYuv.enqueueAsync(canvas, null, reuse);
       if (ready) await sender.pushFrame(ready.data);
       else if (reuse) sender.pool.releaseSingle(reuse);
@@ -762,7 +763,7 @@ const createWebCodecsCapture = async ({
                { "content-type": "application/octet-stream" }, { label: "mp4start", attempts: 3 });
   }
 
-  const gpuYuv = GpuYuv420Converter.tryCreate(width, height, { pboCount: 3 });
+  const gpuYuv = GpuYuv420Converter.tryCreate(width, height, { pboCount: 4 });
   const i420Pool = gpuYuv
     ? new RawFrameBufferPool({ frameBytes: gpuYuv.frameByteLength, batchFrames: 1, maxSinglePoolSize: 5 })
     : null;
@@ -833,12 +834,24 @@ const createWebCodecsCapture = async ({
         queuedChunks >= MAX_IN_FLIGHT * 2 ||
         (bridge && bridge.ws.bufferedAmount > 8 * 1024 * 1024)
       ) {
-        await fastYield();
+        if (encoder.encodeQueueSize >= MAX_IN_FLIGHT && typeof encoder.addEventListener === "function") {
+          await new Promise((resolve) => {
+            const done = () => {
+              clearTimeout(timer);
+              encoder.removeEventListener("dequeue", done);
+              resolve();
+            };
+            const timer = setTimeout(done, 16);
+            encoder.addEventListener("dequeue", done, { once: true });
+          });
+        } else {
+          await fastYield();
+        }
         if (encError) throw encError;
         if (bridge?.getError()) throw bridge.getError();
       }
       if (gpuYuv) {
-        const reuse = gpuYuv.pending.length >= gpuYuv.pboCount ? i420Pool.acquireSingle() : null;
+        const reuse = gpuYuv.pending.length + 1 >= gpuYuv.pboCount ? i420Pool.acquireSingle() : null;
         const ready = await gpuYuv.enqueueAsync(canvas, index, reuse);
         if (ready) {
           try {

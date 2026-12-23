@@ -144,6 +144,23 @@ export class RawFramePipeSender {
 
     const frames = this.pendingFrames;
     this.pendingFrames = [];
+    // Zero-copy fast path when sending a single un-headered frame (HTTP raw pipe with batchFrames=1).
+    if (frames.length === 1 && this.headerBytes === 0) {
+      const single = frames[0];
+      const isLastRef = single === this.lastFrame;
+      if (isLastRef) this.lastFrameInPending = false;
+      const sendTask = Promise.resolve()
+        .then(() => this.sendBatch(single, 1))
+        .catch((error) => {
+          this.pipelineError ??= error instanceof Error ? error : new Error(String(error));
+        })
+        .finally(() => {
+          if (!isLastRef) this.pool.releaseSingle(single);
+          this.inFlightSends.delete(sendTask);
+        });
+      this.inFlightSends.add(sendTask);
+      return;
+    }
     const totalBytes = frames.length * this.frameBytes;
     const batchBuf = this.pool.acquireBatch(totalBytes);
     if (typeof this.writeHeader === "function") {

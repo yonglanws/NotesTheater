@@ -41,6 +41,9 @@ const TYPES = {
 const typeOf = (p) => TYPES[path.extname(p).toLowerCase()] || "application/octet-stream";
 const encOf = (p) => (p.endsWith(".gz") ? "gzip" : p.endsWith(".br") ? "br" : null);
 const JW = /^[a-z0-9][a-z0-9-]{2,80}$/;
+// A warm entry nobody is waiting on any more (its page never connected, or its delivery was never polled) is
+// evicted by the sweep in registerWarm once it is this old. Entries with a live waiter are never evicted.
+const WARM_TTL_MS = 5 * 60 * 1000;
 let bridgeRefCount = 0;
 const SOUND_EXT = new Set(["wav", "m4a", "mp3", "flac", "ogg", "aac", "opus", "bin"]);
 const FONT_EXT_FORMAT = new Map([
@@ -553,8 +556,20 @@ export const createPageServer = ({ site = "", files = new Map(), core = CUBISM_C
         return job;
       },
       registerWarm(warmConfig = {}) {
+        // Sweep orphaned warm entries: a page that never connected (or a delivery nobody polled) would otherwise pin
+        // its record and config for the life of the server. An entry with a live waiter (waiterRes) is kept.
+        const cutoff = Date.now() - WARM_TTL_MS;
+        for (const [wid, old] of warms) {
+          if (old.createdAt > cutoff || old.waiterRes) continue;
+          old.disposed = true;
+          old.cleanupWaiter?.();
+          old.cleanupWaiter = null;
+          old.config = null;
+          warms.delete(wid);
+        }
         const id = `warm-${Date.now().toString(36)}-${crypto.randomBytes(4).toString("hex")}`;
-        const rec = { id, config: { ...warmConfig }, jobId: "", waiterRes: null, cleanupWaiter: null, disposed: false };
+        const rec = { id, config: { ...warmConfig }, jobId: "", waiterRes: null, cleanupWaiter: null, disposed: false,
+                      createdAt: Date.now() };
         warms.set(id, rec);
         return {
           id,
@@ -591,6 +606,10 @@ export const createPageServer = ({ site = "", files = new Map(), core = CUBISM_C
           job.mp4Handle = null;
         }
         jobs.delete(job.id);
+        // The caller still holds the job handle: drop the overlay files and config now so a finished render's story
+        // buffers are not pinned until that handle goes out of scope.
+        job.files = null;
+        job.config = null;
       },
       close() {
         if (acquiredBridge) {
@@ -610,7 +629,19 @@ export const createPageServer = ({ site = "", files = new Map(), core = CUBISM_C
           rec.waiterRes = null;
         }
         warms.clear();
-        return new Promise((r) => { server.closeAllConnections(); server.close(() => r()); });
+        // Jobs that were never removed: close their MP4 handles and release the overlay files / config they pin.
+        const closing = [];
+        for (const job of jobs.values()) {
+          if (job.mp4Handle) {
+            try { closing.push(job.mp4Handle.close().catch(() => {})); } catch { /* ignore */ }
+            job.mp4Handle = null;
+          }
+          job.files = null;
+          job.config = null;
+        }
+        jobs.clear();
+        return new Promise((r) => { server.closeAllConnections(); server.close(() => r()); })
+          .then(() => Promise.allSettled(closing));
       },
       server,
     });

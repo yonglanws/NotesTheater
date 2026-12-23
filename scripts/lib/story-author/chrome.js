@@ -275,10 +275,23 @@ export class BrowserPool {
 
   async _launchEntry({ key, executable, gpu, width, height, extraArgs }) {
     const profile = fs.mkdtempSync(path.join(os.tmpdir(), "story-author-pool-"));
+    const lowShm = (() => {
+      if (process.platform !== "linux") return false;
+      try {
+        const st = fs.statfsSync("/dev/shm");
+        return st.bsize * st.blocks < 256 * 1024 * 1024;
+      } catch {
+        return true;
+      }
+    })();
     const args = [
       "--headless=new", "--remote-debugging-port=0", `--user-data-dir=${profile}`, "--no-first-run",
-      "--no-default-browser-check", "--disable-extensions", "--mute-audio", "--hide-scrollbars",
+      "--no-default-browser-check", "--disable-extensions", "--disable-default-apps",
+      "--disable-background-networking", "--disable-component-update",
+      "--disk-cache-size=1048576", "--media-cache-size=1048576", "--disable-gpu-shader-disk-cache",
+      "--mute-audio", "--hide-scrollbars",
       "--enable-logging=stderr", `--window-size=${width},${height}`,
+      ...(lowShm ? ["--disable-dev-shm-usage"] : []),
       ...(gpu ? [] : ["--enable-unsafe-swiftshader", "--use-angle=swiftshader"]),
       ...extraArgs, "about:blank",
     ];

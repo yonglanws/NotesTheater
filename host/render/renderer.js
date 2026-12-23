@@ -164,6 +164,9 @@ const createDecodePool = ({ sampleRate, signal, logger, concurrency = 4 }) => {
       ac.abort(new Error("decode pool aborted"));
       this.cancelPending();
     },
+    clear() {
+      predecoded.clear();
+    },
   };
 };
 
@@ -613,7 +616,7 @@ export class Renderer {
         sampleRate: cfg.video.audioSampleRate || 48000,
         signal,
         logger: this.logger,
-        concurrency: 4,
+        concurrency: 2,
       });
       const resolvedHostFiles = new Map();
       job = pageServer.createJob(jobConfig, {
@@ -742,6 +745,7 @@ export class Renderer {
           : pipeSession.finish(),
       ]);
       void pipeResult;
+      decodePool.clear();
       onProgress("encoding", 0.8, "编码 MP4");
       const output = path.join(cfg.paths.output, `${jobId}.mp4`);
       const rawVideoFile = report.captureMode === "webcodecs" ? job.mp4File : path.join(job.dir, "pipe.mp4");

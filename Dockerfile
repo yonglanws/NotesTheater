@@ -141,6 +141,7 @@ RUN sed -i 's/\r$//' /usr/local/bin/docker-entrypoint.sh \
     && mkdir -p /app/output /app/cache
 
 ENV NODE_ENV=production \
+    NODE_OPTIONS=--max-old-space-size=1536 \
     PLAYWRIGHT_BROWSERS_PATH=/ms-playwright \
     OURNOTES_FFMPEG=/usr/bin/ffmpeg \
     OURNOTES_HOST=0.0.0.0 \

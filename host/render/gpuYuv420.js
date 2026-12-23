@@ -1,6 +1,6 @@
 /**
  * Browser-side GPU RGBA -> planar I420 (YUV420p) BT.709 converter using WebGL2
- * MRT / packed 4-bytes-per-pixel RGBA8UI/RGBA8 render target + 3-slot PBO ring
+ * MRT / packed 4-bytes-per-pixel RGBA8UI/RGBA8 render target + multi-slot (up to 4) PBO ring
  * for non-blocking async readback.
  *
  * Adapted for Ournotes viewports (1300x600 standard, 1920x886 best):
@@ -194,7 +194,7 @@ const createProgram = (gl, vsSrc, fsSrc) => {
 
 /**
  * WebGL2 PBO-pipelined RGBA -> BT.709 planar I420 converter.
- * Supports 3-slot async readback ring (`enqueueAsync` + `drainAllAsync`) as well as
+ * Supports a multi-slot (up to 4) async readback ring (`enqueueAsync` + `drainAllAsync`) as well as
  * synchronous single-frame readback (`convertSync`).
  */
 export class GpuYuv420Converter {
@@ -354,6 +354,7 @@ export class GpuYuv420Converter {
     const { gl } = this;
     try {
       for (let i = 0; i < 1000 && !this.disposed; i++) {
+        // Timeout must stay 0: Chromium rejects non-zero clientWaitSync timeouts.
         const res = gl.clientWaitSync(sync, 0, 0);
         if (res === gl.ALREADY_SIGNALED || res === gl.CONDITION_SATISFIED) {
           return true;
@@ -362,7 +363,9 @@ export class GpuYuv420Converter {
           this._warnSyncIssue("clientWaitSync returned WAIT_FAILED; proceeding with PBO readback");
           return true;
         }
-        gl.flush();
+        // Never flush inside this loop: on Chromium ANGLE-Vulkan every gl.flush() submits the command buffer
+        // (vkQueueSubmit) and hundreds of them per frame starve the very fence we are polling. enqueueAsync
+        // already flushed once right after fenceSync, so polling with fastYield() is enough.
         await fastYield();
       }
       if (!this.disposed) {
@@ -396,6 +399,9 @@ export class GpuYuv420Converter {
   /**
    * Enqueues `sourceCanvas` into the PBO ring and returns an already-finished older slot
    * `{ meta, data }` when the ring is full, or `null` while priming.
+   *
+   * The new frame is rendered and fenced BEFORE the oldest slot is waited on and read back, so the GPU
+   * converts the new frame while the CPU waits for the fence and copies the old one out.
    * @param {HTMLCanvasElement|OffscreenCanvas|ImageBitmap} sourceCanvas
    * @param {*} meta
    * @param {Uint8Array|null} [reuseBuffer]
@@ -405,9 +411,11 @@ export class GpuYuv420Converter {
     if (this.disposed) return null;
     let completed = null;
     if (this.pending.length >= this.pboCount) {
+      // The caller left the ring full: reclaim the oldest slot (which is `pbos[nextPbo]`) before rendering.
       const oldest = this.pending.shift();
       completed = await this._readSlot(oldest, reuseBuffer);
       if (this.disposed) return null;
+      reuseBuffer = null; // the buffer now belongs to `completed.data`
     }
     const pbo = this.pbos[this.nextPbo];
     this.nextPbo = (this.nextPbo + 1) % this.pboCount;
@@ -415,6 +423,13 @@ export class GpuYuv420Converter {
     const sync = this.gl.fenceSync(this.gl.SYNC_GPU_COMMANDS_COMPLETE, 0);
     this.gl.flush();
     this.pending.push({ pbo, sync, meta });
+    if (completed === null && this.pending.length >= this.pboCount) {
+      // Ring just filled: the oldest slot is exactly the one `nextPbo` needs next call, so reading and
+      // shifting it here frees it before the next enqueue.
+      const oldest = this.pending.shift();
+      completed = await this._readSlot(oldest, reuseBuffer);
+      if (this.disposed) return null;
+    }
     return completed;
   }
 

@@ -89,9 +89,15 @@ export const decodePcm = (input, { sampleRate = 48000, signal = null } = {}) => 
     if (signal?.aborted) return reject(signal.reason || new Error("aborted"));
     if (code !== 0) return reject(new Error(`ffmpeg decode failed: ${stderr.split(/\r?\n/).filter(Boolean).slice(-4).join(" | ")}`));
     const buf = Buffer.concat(chunks);
-    const copy = new ArrayBuffer(buf.length - (buf.length % 4));
-    Buffer.from(copy).set(buf.subarray(0, copy.byteLength));
-    const samples = new Float32Array(copy);
+    const alignedLen = buf.byteLength - (buf.byteLength % 4);
+    let samples;
+    if (buf.byteOffset % 4 === 0 && buf.buffer.byteLength <= buf.byteLength * 2) {
+      samples = new Float32Array(buf.buffer, buf.byteOffset, alignedLen / 4);
+    } else {
+      const copy = new ArrayBuffer(alignedLen);
+      new Uint8Array(copy).set(buf.subarray(0, alignedLen));
+      samples = new Float32Array(copy);
+    }
     resolve({ samples, frames: Math.floor(samples.length / 2), sampleRate, channels: 2 });
   });
 });

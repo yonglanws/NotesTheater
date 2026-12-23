@@ -15,8 +15,11 @@ services:
     group_add:
       - '${VIDEO_GID:-video}'
       - '${RENDER_GID:-render}'
+    # Note: `ipc: host` shares the host's /dev/shm (bypassing `shm_size` in base compose).
     ipc: host
     environment:
       OURNOTES_GPU_PROFILE: intel
       OURNOTES_GPU_MODE: intel
       LIBVA_DRIVER_NAME: '${LIBVA_DRIVER_NAME:-iHD}'
+      NODE_OPTIONS: '${NODE_OPTIONS:---max-old-space-size=1536}'
+      # On <=8 GiB hosts (e.g. server 55), consider setting OURNOTES_MEMORY_PROFILE: low in .env or here.

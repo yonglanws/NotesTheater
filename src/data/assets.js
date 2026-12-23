@@ -191,6 +191,7 @@ export class AssetStore {
           files[role] = content(`${id}#${role}`, f, TEXT_ASSET.test(f.asset ?? ""));
         objects[id] = { class: o.class, name: o.name, files };
       }
+      got.clear();
       const { files: _files, objects: _objects, ...info } = man;
       return new AssetStore({ text, bytes: bin, objects, info });
     } catch (e) {
