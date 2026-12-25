@@ -6,7 +6,7 @@
 任何机器人或客户端只需要调用 HTTP API；官方对接的 AstrBot 插件已拆分为独立仓库
 [astrbot_plugin_ournotes_script](https://github.com/yonglanws/astrbot_plugin_ournotes_script)。
 
-与 [SekaiTheater](https://github.com/yonglanws/MySekaiStoryteller-API) 的对应关系：
+与 [SekaiTheater](https://github.com/yonglanws/SekaiTheater) 的对应关系：
 
 - **画风与引擎是 Our Notes**：直接运行本仓库的 `StorySession`（游戏自己的 13:6 对话 UI、Live2D 着色器、舞台、
   相机与字体），不是 Project SEKAI 的 PixiJS 渲染器。
@@ -192,8 +192,8 @@ npm run host:ai-site-story -- --site resources/site --base stories/10610.json --
 ## 安装与启动
 
 ```sh
-git clone https://github.com/yonglanws/ournotes-render.git
-cd ournotes-render
+git clone https://github.com/yonglanws/NotesTheater.git
+cd NotesTheater
 npm install                       # 根目录一次安装；host 是 npm workspace
 npm run init-config               # 交互式生成 config.yaml 与 .env（也可手动 cp config.example.yaml config.yaml）
 npm run build:rust                # 可选：构建原生 Rust NAPI/CLI 导出引擎（缺省自动回退 JS/FFmpeg）

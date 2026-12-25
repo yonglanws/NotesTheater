@@ -13,7 +13,7 @@
 这套格式来自对官方 ADV 命令的归纳：`Stage`、`Character`、`In` / `Out`、`Motion`、`Expression`、`Talk`、`Focus`、`Track`、`LookTarget`、`FadeOut` / `FadeIn`、`Delay`。它不试图暴露全部命令，而是把官方演出中最常用的部分做成可校验、可让 AI 稳定生成的子集。
 
 台词内 `actions` 的时间比例、说话者/听者双通道和“一句一个主动作”的预算，参考了
-[SekaiTheater](https://github.com/yonglanws/MySekaiStoryteller-API) 的 story format；本项目把它们编译成
+[SekaiTheater](https://github.com/yonglanws/SekaiTheater) 的 story format；本项目把它们编译成
 Our Notes 自己的 `Talk` 行 + `HostActions` 扩展，并在官方 ADV 的虚拟时钟上执行。
 
 ## 官方一集的节奏（30 部官方样本：8 部本地章节 + 22 部双人友情戏）

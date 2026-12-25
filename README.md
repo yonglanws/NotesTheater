@@ -29,7 +29,7 @@
 - **全量云端中文语义目录与官方 ADV 演出**：内置离线语义目录，覆盖 **343** 张舞台、**91** 首 BGM、**345** 条 SE、**267** 套 Live2D 模型（209 TW + 58 JP）及遮罩/滤镜/粒子/CG/转场 donor 索引；支持两人 `left`/`right` + `middle`、三人 `far-left`/`center`/`far-right` + `near` 与单人 `close` 特写、`_L`/`_R`/`_C` 朝向自动映射、平滑自动运镜、听者反应、角色专属动作隔离与景深自动闭合。
 - **内置 29 份角色人设与统一三阶段 AI 编剧**：仓库内置 `personas/` 目录（`家团`、`梦限大`、`茉团`、`鸡狗` 4 组共 **29 份** BanG Dream! Our Notes 角色人设卡，严格隔离非本域设定），省略 `story.personaDirs` 时自动加载（支持自定义目录覆盖或设 `OURNOTES_STORY_PERSONA_DIRS=none` 关闭）。支持 `staged`（默认）、`hybrid` / `agent`（三阶段上下文隔离 + 14 工具驱动 + 导演终审闭环，失败自动回退 `staged`）与 `single`，内置自适应多维 RAG（默认 `qwen3-embedding-8b` + `qwen3-reranker-8b` RRF 重排，接口不可用时自动降级 BM25 + CJK bigram 词法检索）。
 - **原生 Rust + 二进制 WebSocket 零拷贝导出**：`native/ournotes-export-rs/` 提供 NAPI-RS 插件与 CLI 双后端（缺构建产物时无缝回退 JS/FFmpeg），覆盖 Symphonia 解码、CRI Ducking 与口型包络混音、WebGL2 4-slot PBO / 共享上下文 NV12 & I420 采集、`RawFramePipeSender` 有界缓冲池、单通道二进制 WebSocket 零拷贝桥接与静态帧重复，以及 Intel QSV / VAAPI `low_power` / NVIDIA NVENC / AMD AMF / `libx264` / `libx265`（`video.codec: h264 | hevc`）与保留 BT.709 VUI 的 MP4 封装。
-- **可选语音合成与混音**：支持 GPT-SoVITS（`api_v2`）与 Irodori-TTS（OpenAI 兼容 `/v1/audio/speech`），通过 `tts.provider` 切换，音色表写在 `tts.voices` 或 `tts.voicesFile: voices.yaml`（模板见 `voices.example.yaml`），与 [SekaiTheater](https://github.com/yonglanws/MySekaiStoryteller-API) 共享相同字段格式。
+- **可选语音合成与混音**：支持 GPT-SoVITS（`api_v2`）与 Irodori-TTS（OpenAI 兼容 `/v1/audio/speech`），通过 `tts.provider` 切换，音色表写在 `tts.voices` 或 `tts.voicesFile: voices.yaml`（模板见 `voices.example.yaml`），与 [SekaiTheater](https://github.com/yonglanws/SekaiTheater) 共享相同字段格式。
 - **确定性渲染与安全默认值**：固定 `1/30s` 虚拟时钟推进，音频由页面事件在虚拟时间轴重建；密钥仅从环境变量读取，调用方远程 URL 严防 SSRF，API 支持 Bearer 鉴权与滑动窗口限流，CORS 默认关闭。
 
 ## Docker 一键部署
@@ -163,5 +163,5 @@ node scripts/stories/official-bench.mjs --mode eval --pipeline hybrid --render -
 ## 相关项目与协议
 
 - [astrbot_plugin_ournotes_script](https://github.com/yonglanws/astrbot_plugin_ournotes_script)：独立 AstrBot 插件，提供 `/视频对话`、`/剧本生成` 指令对接本服务。
-- [SekaiTheater](https://github.com/yonglanws/MySekaiStoryteller-API)：同系列 Project SEKAI 风格无头 Live2D 剧情视频渲染服务，共享 TTS 配置格式。
+- [SekaiTheater](https://github.com/yonglanws/SekaiTheater)：同系列 Project SEKAI 风格无头 Live2D 剧情视频渲染服务，共享 TTS 配置格式。
 - 开源协议沿用 **[AGPL-3.0-only](LICENSE)**（上游基础：[empty-sekai/ournotes-player](https://github.com/empty-sekai/ournotes-player)）。游戏资源、商标、Live2D Cubism Core、LLM 与 TTS 服务分别受各自许可约束；本仓库不附带这些资源。
