@@ -1,5 +1,5 @@
 {
-  "name": "ournotes-render",
+  "name": "notes-theater",
   "version": "0.4.0",
   "description": "Headless pure-API Our Notes style Live2D story video renderer: AI story direction, TTS, deterministic frames and MP4",
   "license": "AGPL-3.0-only",

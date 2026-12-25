@@ -6,7 +6,7 @@
 任何机器人或客户端只需要调用 HTTP API；官方对接的 AstrBot 插件已拆分为独立仓库
 [astrbot_plugin_ournotes_script](https://github.com/yonglanws/astrbot_plugin_ournotes_script)。
 
-与 [MySekaiStoryteller-API](https://github.com/yonglanws/MySekaiStoryteller-API) 的对应关系：
+与 [SekaiTheater](https://github.com/yonglanws/MySekaiStoryteller-API) 的对应关系：
 
 - **画风与引擎是 Our Notes**：直接运行本仓库的 `StorySession`（游戏自己的 13:6 对话 UI、Live2D 着色器、舞台、
   相机与字体），不是 Project SEKAI 的 PixiJS 渲染器。

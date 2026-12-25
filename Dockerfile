@@ -1,11 +1,11 @@
 # =============================================================================
-# ournotes-player — Production Multi-Stage Dockerfile
+# NotesTheater — Production Multi-Stage Dockerfile
 # =============================================================================
 # Build (default international mirrors):
-#   docker build -t ournotes-player .
+#   docker build -t notes-theater .
 #
 # Build (China mirror acceleration — rsproxy.cn + npmmirror.com):
-#   docker build --build-arg BUILD_MIRROR=cn -t ournotes-player .
+#   docker build --build-arg BUILD_MIRROR=cn -t notes-theater .
 # =============================================================================
 
 # Uses Microsoft's Playwright Ubuntu Noble image which bundles Node 22 + full Chromium

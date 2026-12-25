@@ -1,4 +1,4 @@
-# ournotes-render
+# NotesTheater
 
 **A headless, pure-API video renderer for Our Notes style Live2D story scenes.**
 
@@ -57,7 +57,7 @@ Set `BUILD_MIRROR=cn` in `.env` to use China mirrors (`rsproxy.cn` + `npmmirror.
 
 ### TTS & API usage
 
-TTS supports GPT-SoVITS (`api_v2`) and Irodori-TTS (OpenAI-compatible `/v1/audio/speech`), configured via `tts.provider` using the same schema as [MySekaiStoryteller-API](https://github.com/yonglanws/MySekaiStoryteller-API). See [TTS guide](docs/tts.md).
+TTS supports GPT-SoVITS (`api_v2`) and Irodori-TTS (OpenAI-compatible `/v1/audio/speech`), configured via `tts.provider` using the same schema as [SekaiTheater](https://github.com/yonglanws/MySekaiStoryteller-API). See [TTS guide](docs/tts.md).
 
 ```sh
 npm run tts:check                          # inspect the voice table

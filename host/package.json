@@ -1,5 +1,5 @@
 {
-  "name": "ournotes-render-host",
+  "name": "notes-theater-host",
   "version": "0.4.0",
   "private": true,
   "description": "Headless pure-API ournotes-style Live2D video rendering host: queue, AI director, TTS and deterministic frames",

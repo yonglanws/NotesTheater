@@ -1,5 +1,5 @@
 # =============================================================================
-# ournotes-player — Default Docker Compose
+# NotesTheater — Default Docker Compose
 # =============================================================================
 # Quick start:
 #   cp .env.example .env          # Edit OURNOTES_LLM_API_KEY / OURNOTES_LLM_BASE_URL / OURNOTES_LLM_MODEL

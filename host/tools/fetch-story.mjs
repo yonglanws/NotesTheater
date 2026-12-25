@@ -86,7 +86,7 @@ const get = async (url, what) => {
   let current = new URL(String(url));
   for (let hop = 0; hop < 6; hop++) {
     await checkUrl(current, what);
-    const response = await fetch(current, { redirect: "manual", headers: { "user-agent": "ournotes-render-host/1" } });
+    const response = await fetch(current, { redirect: "manual", headers: { "user-agent": "notes-theater-host/1" } });
     if ([301, 302, 303, 307, 308].includes(response.status)) {
       const location = response.headers.get("location");
       if (!location) throw new Error(`${what}: redirect without Location`);

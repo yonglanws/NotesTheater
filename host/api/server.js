@@ -202,7 +202,7 @@ export class ApiServer {
       browser = authed ? { error: e.message } : { available: false };
     }
     sendJson(res, 200, {
-      success: true, service: "ournotes-player-host", version, uptimeSeconds: Math.round((Date.now() - this.startedAt) / 1000),
+      success: true, service: "notes-theater-host", version, uptimeSeconds: Math.round((Date.now() - this.startedAt) / 1000),
       site: !this.config.assets?.cloudOnly && this.config.paths.site
         ? { configured: true, kind: "product", ...(authed ? { dir: this.config.paths.site } : {}) }
         : !this.config.assets?.cloudOnly && this.config.paths.siteFormat
