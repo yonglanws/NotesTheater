@@ -382,7 +382,24 @@ export class GpuYuv420Converter {
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, width, height, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+    // When copying from a default framebuffer created with `alpha: false` (effective format RGB8),
+    // WebGL2 rejects copyTexSubImage2D into RGBA8 with GL_INVALID_OPERATION (1282), leaving srcTex black.
+    const ctxAttrs =
+      this.isSharedContext && typeof gl.getContextAttributes === "function"
+        ? gl.getContextAttributes()
+        : null;
+    const useRgbSrc = ctxAttrs?.alpha === false;
+    gl.texImage2D(
+      gl.TEXTURE_2D,
+      0,
+      useRgbSrc ? gl.RGB8 : gl.RGBA8,
+      width,
+      height,
+      0,
+      useRgbSrc ? gl.RGB : gl.RGBA,
+      gl.UNSIGNED_BYTE,
+      null
+    );
 
     this.outTex = gl.createTexture();
     gl.bindTexture(gl.TEXTURE_2D, this.outTex);

@@ -261,9 +261,9 @@ describe("MSST beta4 optimizations & fixes ported to ournotes-player", () => {
     assert.equal(doc.beats[2].expression, undefined);
   });
 
-  test("GpuYuv420Converter.tryCreateShared flips Y for copyTexSubImage2D and restores GL state", async () => {
+  test("GpuYuv420Converter.tryCreateShared flips Y for copyTexSubImage2D, matches RGB8 for alpha:false, and restores GL state", async () => {
     const { GpuYuv420Converter } = await import("../render/gpuYuv420.js");
-    const calls = { copyTex: 0, texSubImage: 0, restoredVp: null, restoredFbo: null };
+    const calls = { copyTex: 0, texSubImage: 0, restoredVp: null, restoredFbo: null, srcTexFormats: [] };
     const prevFbo = { tag: "fbo" };
     const prevProg = { tag: "prog" };
     const prevVao = { tag: "vao" };
@@ -271,6 +271,7 @@ describe("MSST beta4 optimizations & fixes ported to ournotes-player", () => {
     const prevPbo = { tag: "pbo" };
     const prevVp = new Int32Array([0, 0, 1300, 600]);
     const uniforms = {};
+    let ctxAlpha = false;
     const gl = {
       VERTEX_SHADER: 1, FRAGMENT_SHADER: 2, COMPILE_STATUS: 3, LINK_STATUS: 4,
       FRAMEBUFFER: 5, COLOR_ATTACHMENT0: 6, TEXTURE_2D: 7, FRAMEBUFFER_COMPLETE: 8,
@@ -281,7 +282,8 @@ describe("MSST beta4 optimizations & fixes ported to ournotes-player", () => {
       SCISSOR_TEST: 26, BLEND: 27, DEPTH_TEST: 28, CULL_FACE: 29, STENCIL_TEST: 30,
       FRAMEBUFFER_BINDING: 31, VIEWPORT: 32, CURRENT_PROGRAM: 33, VERTEX_ARRAY_BINDING: 34,
       ACTIVE_TEXTURE: 35, TEXTURE_BINDING_2D: 36, PIXEL_PACK_BUFFER_BINDING: 37, COLOR_WRITEMASK: 38,
-      ARRAY_BUFFER_BINDING: 39,
+      ARRAY_BUFFER_BINDING: 39, RGB: 40, RGB8: 41,
+      getContextAttributes: () => ({ alpha: ctxAlpha }),
       createShader: () => ({}), shaderSource: () => {}, compileShader: () => {},
       getShaderParameter: () => true, deleteShader: () => {},
       createProgram: () => ({}), attachShader: () => {}, linkProgram: () => {},
@@ -290,7 +292,11 @@ describe("MSST beta4 optimizations & fixes ported to ournotes-player", () => {
       createVertexArray: () => ({}), bindVertexArray: () => {}, deleteVertexArray: () => {},
       createBuffer: () => ({}), bindBuffer: () => {}, bufferData: () => {}, deleteBuffer: () => {},
       enableVertexAttribArray: () => {}, vertexAttribPointer: () => {},
-      createTexture: () => ({}), bindTexture: () => {}, texParameteri: () => {}, texImage2D: () => {}, deleteTexture: () => {},
+      createTexture: () => ({}), bindTexture: () => {}, texParameteri: () => {},
+      texImage2D: (_t, _l, internal, _w, _h, _b, format) => {
+        calls.srcTexFormats.push([internal, format]);
+      },
+      deleteTexture: () => {},
       createFramebuffer: () => ({}), bindFramebuffer: (_t, f) => { calls.restoredFbo = f; },
       framebufferTexture2D: () => {}, checkFramebufferStatus: () => 8, deleteFramebuffer: () => {},
       activeTexture: () => {},
@@ -322,6 +328,7 @@ describe("MSST beta4 optimizations & fixes ported to ournotes-player", () => {
     };
     const conv = GpuYuv420Converter.tryCreateShared(gl, 16, 16, { pboCount: 2, pixelFormat: "nv12" });
     assert.ok(conv && conv.isSharedContext === true && conv.pixelFormat === "nv12");
+    assert.deepEqual(calls.srcTexFormats[0], [gl.RGB8, gl.RGB]);
     conv.convertSync(null);
     assert.equal(calls.copyTex, 1);
     assert.equal(calls.texSubImage, 0);
@@ -329,5 +336,12 @@ describe("MSST beta4 optimizations & fixes ported to ournotes-player", () => {
     assert.deepEqual(calls.restoredVp, [0, 0, 1300, 600]);
     assert.equal(calls.restoredFbo, prevFbo);
     conv.dispose();
+
+    ctxAlpha = true;
+    calls.srcTexFormats.length = 0;
+    const convAlpha = GpuYuv420Converter.tryCreateShared(gl, 16, 16, { pboCount: 2, pixelFormat: "nv12" });
+    assert.ok(convAlpha);
+    assert.deepEqual(calls.srcTexFormats[0], [gl.RGBA8, gl.RGBA]);
+    convAlpha.dispose();
   });
 });
