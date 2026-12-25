@@ -283,6 +283,32 @@ describe("MSST beta4 optimizations & fixes ported to ournotes-player", () => {
     assert.ok(between.some((b) => b.postEffectStop === true), "postEffectStop inserted behind fade-out curtain");
   });
 
+  test("repairActingHygieneInvariants aligns listener nod facing, breaks repeated nods, and skips sad override on shy apology", () => {
+    const doc = {
+      cast: { a: { model: "m_a", name: "A" }, b: { model: "m_b", name: "B" } },
+      beats: [
+        { scene: "s1", positions: { a: "left", b: "right" } },
+        { say: "b", text: "哈哈别紧张", motion: "mtn_smile01", expression: "exp_smile02",
+          actions: [{ at: 0, cast: "a", motion: "mtn_nod01_C", expression: "exp_idle01" }] },
+        { say: "b", text: "快过来吧", motion: "mtn_kime01", expression: "exp_smile02",
+          actions: [{ at: 0, cast: "a", motion: "mtn_nod01_C", expression: "exp_smile01" }] },
+        { say: "a", text: "对、对不起！", motion: "mtn_nervous01", expression: "exp_shy01",
+          actions: [{ at: 0, cast: "b", expression: "exp_smile02" }] },
+      ],
+    };
+    const catalog = {
+      models: [
+        { id: "m_a", motions: ["mtn_nod01_C", "mtn_nod01_L", "mtn_idle01_L", "mtn_nervous01"], expressions: ["exp_idle01", "exp_smile01", "exp_shy01"] },
+        { id: "m_b", motions: ["mtn_smile01", "mtn_kime01"], expressions: ["exp_idle01", "exp_smile02", "exp_sad01"] },
+      ],
+    };
+    const res = repairActingHygieneInvariants(doc, { catalog });
+    assert.equal(doc.beats[1].actions[0].motion, "mtn_nod01_L", "first listener nod aligns to left slot");
+    assert.equal(doc.beats[2].actions[0].motion, "mtn_idle01_L", "repeated listener nod downgrades to slot idle");
+    assert.equal(doc.beats[3].actions[0].expression, "exp_smile02", "shy apology does not force partner sad");
+    assert.ok(res.fixes.some((f) => f.includes("broke repeated listener nod")));
+  });
+
   test("GpuYuv420Converter.tryCreateShared flips Y for copyTexSubImage2D, matches RGB8 for alpha:false, and restores GL state", async () => {
     const { GpuYuv420Converter } = await import("../render/gpuYuv420.js");
     const calls = { copyTex: 0, texSubImage: 0, restoredVp: null, restoredFbo: null, srcTexFormats: [], pixelStores: [], copyErr: 0 };

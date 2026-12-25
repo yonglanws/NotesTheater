@@ -15,8 +15,15 @@ const categoryNameOf = (event) => {
   return event.category === 0 ? "Bgm" : event.category === 1 ? "Se" : "Voice";
 };
 
+const ACF_GAIN_SE = 0.80;
+const VOICE_DUCK_LEVEL = 0.65;
+const SE_DUCK_LEVEL = 0.80;
+const DUCK_RELEASE_SEC = 0.5;
+
 const busGain = (event, { bgmEnabled = true, bgmVolume = 0.7 } = {}) => {
-  if (categoryNameOf(event) !== "Bgm") return 1;
+  const cat = categoryNameOf(event);
+  if (cat === "Se") return ACF_GAIN_SE;
+  if (cat !== "Bgm") return 1;
   if (bgmEnabled === false) return 0;
   const vol = Number(bgmVolume);
   return Number.isFinite(vol) ? Math.max(0, Math.min(1, vol)) : 0.7;
@@ -157,8 +164,30 @@ export const mixAudio = async ({ report, cuesDir, predecoded = null, sampleRate 
   const uniqueIds = [...new Set(plays.map((p) => String(p.soundId)))];
   await mapLimit(uniqueIds, 4, (id) => load(id), signal);
 
+  // First pass: collect Voice/SE duck spans and mix Voice/SE; defer BGM so ducking mirrors CRI SquareReverse(0.5).
+  const duckGains = new Float32Array(total).fill(1);
+  const applyDuckSpan = (startFrame, endFrame, kind) => {
+    const level = kind === "Voice" ? VOICE_DUCK_LEVEL : SE_DUCK_LEVEL;
+    const s = Math.max(0, Math.min(total, startFrame));
+    const e = Math.max(s, Math.min(total, endFrame));
+    for (let k = s; k < e; k++) if (level < duckGains[k]) duckGains[k] = level;
+    const relSamples = Math.max(1, Math.round(DUCK_RELEASE_SEC * sampleRate));
+    const relEnd = Math.min(total, e + relSamples);
+    for (let k = e; k < relEnd; k++) {
+      const x = (k - e) / relSamples;
+      const curve = kind === "Voice" ? 1 - Math.pow(1 - x, 1.5) : x;
+      const v = level + (1 - level) * curve;
+      if (v < duckGains[k]) duckGains[k] = v;
+    }
+  };
+  const orderedPlays = [...plays].sort((a, b) => {
+    const aBgm = categoryNameOf(a) === "Bgm" ? 1 : 0;
+    const bBgm = categoryNameOf(b) === "Bgm" ? 1 : 0;
+    return aBgm - bBgm;
+  });
+
   let mixed = 0;
-  for (const play of plays) {
+  for (const play of orderedPlays) {
     if (signal?.aborted) throw signal.reason || new Error("aborted");
     const src = await load(play.soundId);
     if (!src) continue;
@@ -197,6 +226,9 @@ export const mixAudio = async ({ report, cuesDir, predecoded = null, sampleRate 
     else endSec = Math.min(duration, playT + Math.max(0, cueDuration - startSec) / speed);
     endSec = Math.min(duration, endSec);
     const endFrame = Math.min(total, Math.round(endSec * sampleRate));
+    if (endFrame > startFrame && (catName === "Voice" || catName === "Se")) {
+      applyDuckSpan(startFrame, endFrame, catName);
+    }
     const loop = cueOfLoop(src.cue, cueDuration);
     let wrote = false;
     for (let i = 0; startFrame + i < endFrame; i++) {
@@ -213,7 +245,8 @@ export const mixAudio = async ({ report, cuesDir, predecoded = null, sampleRate 
           pos = loop.start + ((pos - loop.start) % span);
         }
       } else if (pos >= cueDuration) break;
-      let g = gain * catVol;
+      const oiFrame = startFrame + i;
+      let g = gain * catVol * (catName === "Bgm" ? duckGains[oiFrame] : 1);
       const elapsed = (t - playT) + offsetSec;
       if (fadeIn > 0 && elapsed < fadeIn) g *= elapsed / fadeIn;
       if (fadeOut > 0 && stop) {
@@ -223,7 +256,7 @@ export const mixAudio = async ({ report, cuesDir, predecoded = null, sampleRate 
       }
       if (g <= 0) continue;
       const si = Math.min(src.frames - 1, Math.max(0, Math.round(pos * sampleRate)));
-      const oi = (startFrame + i) * 2;
+      const oi = oiFrame * 2;
       out[oi] += src.samples[si * 2] * g;
       out[oi + 1] += src.samples[si * 2 + 1] * g;
       wrote = true;

@@ -409,6 +409,16 @@ export const syncBeatEmotionContinuity = (doc, { catalog = null, prompt = "" } =
   let frameOpen = false;
   let postEffectOpen = false;
   let dofOpen = false;
+  const lastListenerMotionByCast = new Map();
+  const pickSlotIdleMotion = (safeMotions = [], slot = "") => {
+    const suffix = /left/i.test(slot) ? "_L" : /right/i.test(slot) ? "_R" : "_C";
+    return (
+      safeMotions.find((m) => m.toLowerCase() === `mtn_idle01${suffix.toLowerCase()}`) ||
+      safeMotions.find((m) => /^mtn_idle01$/i.test(m)) ||
+      safeMotions.find((m) => /^mtn_idle/i.test(m)) ||
+      ""
+    );
+  };
   const isDofCapableBeat = (beat) =>
     "say" in beat || "narrate" in beat || "positions" in beat || "action" in beat || "camera" in beat;
   const slotByCast = new Map();
@@ -596,21 +606,43 @@ export const syncBeatEmotionContinuity = (doc, { catalog = null, prompt = "" } =
           if (!act || typeof act !== "object") continue;
           const actorId = act.cast || cid;
           const exprs = modelMap.get(actorId)?.expressions || [];
+          const safeMotions = modelMap.get(actorId)?.motions || [];
+          const actorSlot = slotByCast.get(actorId) || "";
 
-          if (actorId !== cid && act.motion && !isNeutralOrSubtleMotion(act.motion)) {
+          if (actorId !== cid && act.motion) {
             const at = Number(act.at || 0);
             const mCat = classifyMotionCategory(act.motion);
-            if ((at === 0 && speakerHasHeavyMotion) || (at > 0 && HEAVY_MOTION_CATS.has(mCat))) {
+            const prevListenerMtn = lastListenerMotionByCast.get(actorId) || "";
+            const isNod = /^mtn_nod/i.test(act.motion);
+            const isHeavyMismatch = !isNeutralOrSubtleMotion(act.motion) &&
+              ((at === 0 && speakerHasHeavyMotion) || (at > 0 && HEAVY_MOTION_CATS.has(mCat)));
+            const isRepeatedNod = isNod && /^mtn_nod/i.test(prevListenerMtn);
+            if (isHeavyMismatch || isRepeatedNod) {
               const oldMtn = act.motion;
-              const safeMotions = modelMap.get(actorId)?.motions || [];
-              const nodOrIdle = safeMotions.find((m) => /^mtn_(?:nod|idle)/i.test(m)) || "";
-              if (nodOrIdle) act.motion = nodOrIdle;
+              const idle = pickSlotIdleMotion(safeMotions, actorSlot);
+              if (idle) act.motion = idle;
               else delete act.motion;
-              fixes.push(`beat ${i}: softened simultaneous/staggered listener motion "${oldMtn}" on ${actorId}`);
+              fixes.push(
+                isRepeatedNod
+                  ? `beat ${i}: broke repeated listener nod "${oldMtn}" on ${actorId}`
+                  : `beat ${i}: softened simultaneous/staggered listener motion "${oldMtn}" on ${actorId}`,
+              );
+            } else if (isNod && /_[LRC]$/i.test(act.motion)) {
+              const desired = /left/i.test(actorSlot) ? "_L" : /right/i.test(actorSlot) ? "_R" : "";
+              if (desired && !act.motion.endsWith(desired)) {
+                const aligned = act.motion.slice(0, -2) + desired;
+                if (safeMotions.includes(aligned)) {
+                  fixes.push(`beat ${i}: aligned listener nod facing "${act.motion}" -> "${aligned}" on ${actorId}`);
+                  act.motion = aligned;
+                }
+              }
             }
+            lastListenerMotionByCast.set(actorId, act.motion || "");
           }
 
+          const speakerIsShyOnly = lineTone.sad && classifyExpressionCategory(b.expression || "") === "shy" && sceneTense.tension < 2;
           if (actorId !== cid && act.expression && effectiveTenseState.tension >= 2 &&
+              !speakerIsShyOnly &&
               classifyExpressionCategory(act.expression) === "happy" &&
               !isCheerfulComedyContext(text, dramatic)) {
             const replacement = pickListenerFallbackFacial(exprs, effectiveTenseState, { dramaticContext: dramatic });

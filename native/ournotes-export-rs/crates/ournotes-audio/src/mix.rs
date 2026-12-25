@@ -451,6 +451,8 @@ pub fn mix_recording_events(plan: &RecordingMixPlan) -> Result<RecordingMixResul
     let mut left = vec![0.0_f32; total];
     let mut right = vec![0.0_f32; total];
     let mut mixed: usize = 0;
+    let mut duck_spans: Vec<DuckSpan> = Vec::new();
+    let mut pending_bgm: Vec<(usize, &RecordingEventInput, &PreparedAudio, usize, usize, f64, f64, f64, f64, f64, f64, bool, Vec<(f64, f64)>)> = Vec::new();
 
     for play in plays {
         let sid = sound_id_string(&play.sound_id);
@@ -517,7 +519,11 @@ pub fn mix_recording_events(plan: &RecordingMixPlan) -> Result<RecordingMixResul
                 .map(|v| v.clamp(0.0, 1.0))
                 .unwrap_or(0.7)
         };
-        let bus_gain = if cat_name == "Bgm" { bgm_bus } else { 1.0 };
+        let bus_gain = match cat_name {
+            "Bgm" => bgm_bus,
+            "Se" => f64::from(ACF_GAIN_SE),
+            _ => 1.0,
+        };
         let gain = raw_vol * bus_gain;
         if gain <= 0.0 {
             continue;
@@ -546,6 +552,23 @@ pub fn mix_recording_events(plan: &RecordingMixPlan) -> Result<RecordingMixResul
         };
         end_sec = duration.min(end_sec);
         let end_frame = total.min((end_sec * f64::from(sample_rate)).round() as usize);
+        if end_frame <= start_frame {
+            continue;
+        }
+
+        if cat_name == "Voice" {
+            duck_spans.push(DuckSpan {
+                start_sample: start_frame,
+                end_sample: Some(end_frame),
+                kind: DuckKind::Voice,
+            });
+        } else if cat_name == "Se" {
+            duck_spans.push(DuckSpan {
+                start_sample: start_frame,
+                end_sample: Some(end_frame),
+                kind: DuckKind::Se,
+            });
+        }
 
         let (loop_start, loop_end) = match (cue.loop_start, cue.loop_end) {
             (Some(ls), Some(le)) => {
@@ -560,6 +583,26 @@ pub fn mix_recording_events(plan: &RecordingMixPlan) -> Result<RecordingMixResul
             }
             _ => (0.0, cue_duration),
         };
+
+        if cat_name == "Bgm" {
+            pending_bgm.push((
+                start_frame,
+                play,
+                src,
+                end_frame,
+                src_frames,
+                play_t,
+                offset_sec,
+                start_sec,
+                speed,
+                gain,
+                fade_in,
+                is_loop,
+                vol_events,
+            ));
+            let _ = (cue_duration, loop_start, loop_end, fade_out, stop_at);
+            continue;
+        }
 
         let mut wrote = false;
         let sr_f = f64::from(sample_rate);
@@ -610,6 +653,94 @@ pub fn mix_recording_events(plan: &RecordingMixPlan) -> Result<RecordingMixResul
         }
         if wrote {
             mixed += 1;
+        }
+    }
+
+    // Mix BGM in a second pass so Voice/SE ducking matches CRI's SquareReverse(0.5) curve.
+    if !pending_bgm.is_empty() {
+        let duck_gains = compute_bgm_duck_gain_buffer(total, sample_rate, &duck_spans);
+        let sr_f = f64::from(sample_rate);
+        for (start_frame, play, src, end_frame, src_frames, play_t, offset_sec, start_sec, speed, gain, fade_in, is_loop, vol_events) in pending_bgm {
+            let sid = sound_id_string(&play.sound_id);
+            let Some(cue) = cue_map.get(sid.as_str()) else {
+                continue;
+            };
+            let cue_duration = (src_frames as f64) / sr_f;
+            let stop = stop_of(&plan.events, play.id, play.t);
+            let stop_offset = stop.map(|s| s.offset_seconds.max(0.0)).unwrap_or(0.0);
+            let fade_out = stop
+                .filter(|s| s.fade_out)
+                .and_then(|s| s.dur)
+                .unwrap_or(0.0)
+                .max(0.0);
+            let stop_at = stop.map(|s| (s.t + fade_out - stop_offset).max(0.0));
+            let (loop_start, loop_end) = match (cue.loop_start, cue.loop_end) {
+                (Some(ls), Some(le)) => {
+                    let cue_sr = cue.sample_rate.filter(|&r| r.is_finite() && r > 0.0).unwrap_or(48000.0);
+                    let s = ls / cue_sr;
+                    let e = le / cue_sr;
+                    if e > s && s >= 0.0 {
+                        (s, e.min(cue_duration))
+                    } else {
+                        (0.0, cue_duration)
+                    }
+                }
+                _ => (0.0, cue_duration),
+            };
+            let mut vi: isize = -1;
+            let mut cat_vol: f64 = 1.0;
+            while ((vi + 1) as usize) < vol_events.len() && vol_events[(vi + 1) as usize].0 <= play_t {
+                vi += 1;
+                cat_vol = vol_events[vi as usize].1;
+            }
+            let mut wrote = false;
+            for i in 0..end_frame.saturating_sub(start_frame) {
+                let t = play_t + (i as f64) / sr_f;
+                while ((vi + 1) as usize) < vol_events.len() && vol_events[(vi + 1) as usize].0 <= t {
+                    vi += 1;
+                    cat_vol = vol_events[vi as usize].1;
+                }
+                let mut pos = start_sec + ((i as f64) / sr_f) * speed;
+                if is_loop {
+                    if pos >= loop_end {
+                        let span = loop_end - loop_start;
+                        if span <= 0.0 {
+                            break;
+                        }
+                        pos = loop_start + ((pos - loop_start) % span);
+                    }
+                } else if pos >= cue_duration {
+                    break;
+                }
+                let oi = start_frame + i;
+                let mut g = gain * cat_vol * f64::from(duck_gains[oi]);
+                let elapsed = (t - play_t) + offset_sec;
+                if fade_in > 0.0 && elapsed < fade_in {
+                    g *= elapsed / fade_in;
+                }
+                if fade_out > 0.0
+                    && let Some(sa) = stop_at
+                {
+                    let rem = sa - t;
+                    if rem <= 0.0 {
+                        break;
+                    }
+                    if rem < fade_out {
+                        g *= rem / fade_out;
+                    }
+                }
+                if g <= 0.0 {
+                    continue;
+                }
+                let si = ((pos * sr_f).round() as isize).clamp(0, (src_frames - 1) as isize) as usize;
+                let gf = g as f32;
+                left[oi] += src.ch0[si] * gf;
+                right[oi] += src.ch1[si] * gf;
+                wrote = true;
+            }
+            if wrote {
+                mixed += 1;
+            }
         }
     }
 
@@ -1773,5 +1904,52 @@ mod tests {
         assert!(limited > LIMITER_KNEE && limited <= LIMITER_CEILING);
         let limited_neg = soft_limit_sample(-1.5);
         assert!(limited_neg < -LIMITER_KNEE && limited_neg >= -LIMITER_CEILING);
+    }
+
+    #[test]
+    fn mix_recording_events_ducks_bgm_under_voice_and_scales_se() {
+        let tmp = std::env::temp_dir().join(format!("ournotes-rec-duck-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&tmp);
+        let bgm_wav = tmp.join("bgm.wav");
+        let voice_wav = tmp.join("voice.wav");
+        let se_wav = tmp.join("se.wav");
+        let out_wav = tmp.join("out.wav");
+        write_stereo_wav(&bgm_wav, &vec![0.5; 96_000], &vec![0.5; 96_000]).unwrap();
+        write_stereo_wav(&voice_wav, &vec![0.0; 24_000], &vec![0.0; 24_000]).unwrap();
+        write_stereo_wav(&se_wav, &vec![0.5; 24_000], &vec![0.5; 24_000]).unwrap();
+
+        let res = mix_recording_events(&RecordingMixPlan {
+            frames: 60,
+            fps: 30,
+            sample_rate: MIX_RATE,
+            bgm_enabled: Some(true),
+            bgm_volume: Some(0.7),
+            output_path: out_wav.to_string_lossy().into_owned(),
+            output_format: None,
+            audio_bitrate: None,
+            ffmpeg_path: None,
+            cues: vec![
+                RecordingCueInput { sound_id: "1".into(), path: bgm_wav.to_string_lossy().into_owned(), sample_rate: Some(48_000.0), loop_start: None, loop_end: None },
+                RecordingCueInput { sound_id: "2".into(), path: voice_wav.to_string_lossy().into_owned(), sample_rate: Some(48_000.0), loop_start: None, loop_end: None },
+                RecordingCueInput { sound_id: "3".into(), path: se_wav.to_string_lossy().into_owned(), sample_rate: Some(48_000.0), loop_start: None, loop_end: None },
+            ],
+            events: vec![
+                RecordingEventInput { kind: "play".into(), t: 0.0, id: 1, sound_id: serde_json::json!(1), is_loop: true, category: Some(serde_json::json!(0)), cue_categories: vec!["Bgm".into()], volume: Some(1.0), ..Default::default() },
+                RecordingEventInput { kind: "play".into(), t: 0.0, id: 2, sound_id: serde_json::json!(2), is_loop: false, category: Some(serde_json::json!(2)), cue_categories: vec!["Voice".into()], volume: Some(1.0), ..Default::default() },
+                RecordingEventInput { kind: "play".into(), t: 1.0, id: 3, sound_id: serde_json::json!(3), is_loop: false, category: Some(serde_json::json!(1)), cue_categories: vec!["Se".into()], volume: Some(1.0), ..Default::default() },
+            ],
+        }).unwrap();
+        assert_eq!(res.mixed, 3);
+        let decoded = decode_audio_file(&out_wav).unwrap();
+        // t=0.1s: Voice active (silent waveform) ducks BGM to 0.5 * 0.7 * 0.65 = 0.2275
+        let under_voice = decoded.samples[4800 * 2];
+        assert!((under_voice - 0.5 * 0.7 * 0.65).abs() < 0.005, "got {under_voice}");
+        // t=1.1s: SE active (0.5 * 0.80 = 0.40) + BGM ducked by SE (0.5 * 0.7 * 0.80 = 0.28) = 0.68
+        let under_se = decoded.samples[52800 * 2];
+        assert!((under_se - 0.68).abs() < 0.005, "got {under_se}");
+        // t=1.99s: after both release tails, BGM recovers near 0.35
+        let recovered = decoded.samples[95500 * 2];
+        assert!((recovered - 0.35).abs() < 0.01, "got {recovered}");
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }
