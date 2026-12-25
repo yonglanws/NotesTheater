@@ -440,6 +440,7 @@ export class GpuYuv420Converter {
     this.pending = [];
     this.nextPbo = 0;
     this._lastSyncWarnAtMs = -Infinity;
+    this._checkedCopyError = false;
 
     if (this.isSharedContext) {
       gl.activeTexture(prevActiveTex);
@@ -463,6 +464,7 @@ export class GpuYuv420Converter {
     const shared = this.isSharedContext;
     let prevFbo, prevVp, prevProg, prevVao, prevActiveTex, prevTex2d, prevPackBuf;
     let prevScissor, prevBlend, prevDepth, prevCull, prevStencil, prevColorMask;
+    let prevPackAlign, prevPackRowLen, prevPackSkipPixels, prevPackSkipRows;
     if (shared) {
       prevFbo = gl.getParameter(gl.FRAMEBUFFER_BINDING);
       prevVp = gl.getParameter(gl.VIEWPORT);
@@ -470,6 +472,10 @@ export class GpuYuv420Converter {
       prevVao = gl.getParameter(gl.VERTEX_ARRAY_BINDING);
       prevActiveTex = gl.getParameter(gl.ACTIVE_TEXTURE);
       prevPackBuf = gl.getParameter(gl.PIXEL_PACK_BUFFER_BINDING);
+      prevPackAlign = gl.getParameter(gl.PACK_ALIGNMENT);
+      prevPackRowLen = gl.getParameter(gl.PACK_ROW_LENGTH);
+      prevPackSkipPixels = gl.getParameter(gl.PACK_SKIP_PIXELS);
+      prevPackSkipRows = gl.getParameter(gl.PACK_SKIP_ROWS);
       prevScissor = gl.isEnabled(gl.SCISSOR_TEST);
       prevBlend = gl.isEnabled(gl.BLEND);
       prevDepth = gl.isEnabled(gl.DEPTH_TEST);
@@ -484,6 +490,10 @@ export class GpuYuv420Converter {
       gl.disable(gl.CULL_FACE);
       gl.disable(gl.STENCIL_TEST);
       gl.colorMask(true, true, true, true);
+      gl.pixelStorei(gl.PACK_ALIGNMENT, 4);
+      gl.pixelStorei(gl.PACK_ROW_LENGTH, 0);
+      gl.pixelStorei(gl.PACK_SKIP_PIXELS, 0);
+      gl.pixelStorei(gl.PACK_SKIP_ROWS, 0);
     } else {
       gl.activeTexture(gl.TEXTURE0);
     }
@@ -492,7 +502,18 @@ export class GpuYuv420Converter {
     if (shared) {
       // Read directly from the default framebuffer on the same WebGL2 context (GPU-to-GPU copy).
       gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+      if (!this._checkedCopyError && typeof gl.getError === "function") {
+        // Drain any pre-existing error once before checking the first copyTexSubImage2D.
+        while (gl.getError() !== gl.NO_ERROR) { /* clear prior error */ }
+      }
       gl.copyTexSubImage2D(gl.TEXTURE_2D, 0, 0, 0, 0, 0, this.width, this.height);
+      if (!this._checkedCopyError && typeof gl.getError === "function") {
+        this._checkedCopyError = true;
+        const err = gl.getError();
+        if (err !== gl.NO_ERROR) {
+          this._warnSyncIssue(`copyTexSubImage2D failed with GL error ${err}; converted frames may be black`);
+        }
+      }
     } else {
       gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
       gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, gl.RGBA, gl.UNSIGNED_BYTE, sourceCanvas);
@@ -517,6 +538,10 @@ export class GpuYuv420Converter {
 
     if (shared) {
       gl.bindBuffer(gl.PIXEL_PACK_BUFFER, prevPackBuf);
+      gl.pixelStorei(gl.PACK_ALIGNMENT, prevPackAlign);
+      gl.pixelStorei(gl.PACK_ROW_LENGTH, prevPackRowLen);
+      gl.pixelStorei(gl.PACK_SKIP_PIXELS, prevPackSkipPixels);
+      gl.pixelStorei(gl.PACK_SKIP_ROWS, prevPackSkipRows);
       gl.bindFramebuffer(gl.FRAMEBUFFER, prevFbo);
       gl.viewport(prevVp[0], prevVp[1], prevVp[2], prevVp[3]);
       gl.useProgram(prevProg);

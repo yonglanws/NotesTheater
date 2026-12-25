@@ -967,7 +967,10 @@ const createCapturePipeline = async ({
   if (useRustExporter !== false && !watermark && pipeVideoFile) {
     const wsPipe = await createRustWsPipeCapture({
       pipeVideoFile, canvas, gl, width, height, fps, videoCodec, encoder, crf, preset, gpu,
-    }).catch(() => null);
+    }).catch((e) => {
+      console.warn(`Rust WS pipe init failed (${e?.message || e}); falling back`);
+      return null;
+    });
     if (wsPipe) return wsPipe;
   }
   if (rawHttpPipe && !watermark) {

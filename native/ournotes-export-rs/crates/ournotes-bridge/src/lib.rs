@@ -653,8 +653,9 @@ fn handle_connection(
     }
 
     for (_, target) in targets {
-        if let StreamTarget::Pipe(pipe) = target {
-            pipe.abort();
+        match target {
+            StreamTarget::Pipe(pipe) => pipe.abort(),
+            StreamTarget::File(sink) => sink.abort(),
         }
     }
 }
@@ -760,7 +761,31 @@ mod tests {
         assert!(aborted.contains("\"op\":\"aborted\""));
         assert!(!abort_file.exists());
 
+        // Dropping the WS connection without closing an open file stream also removes the partial file.
+        let orphan_file = dir.join("orphan.bin");
+        client
+            .send(Message::Text(
+                serde_json::json!({
+                    "op": "open-file",
+                    "streamId": 9,
+                    "path": orphan_file.to_string_lossy(),
+                    "truncate": true
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        let _ = client.read().unwrap();
+        assert!(orphan_file.exists());
         let _ = client.close(None);
+        drop(client);
+        for _ in 0..50 {
+            if !orphan_file.exists() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(!orphan_file.exists());
+
         srv.stop();
         let _ = std::fs::remove_dir_all(&dir);
     }

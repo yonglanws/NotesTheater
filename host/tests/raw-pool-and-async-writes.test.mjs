@@ -162,6 +162,48 @@ test("RawFramePipeSender preserves strict FIFO batch order even when maxInFlight
   assert.deepEqual(order, [1, 2, 3, 4, 5, 6]);
 });
 
+test("RawFramePipeSender does not recycle in-flight zero-copy lastFrame before sendBatch settles", async () => {
+  const frameBytes = 16;
+  let releaseFirst;
+  const firstGate = new Promise((r) => { releaseFirst = r; });
+  let capturedFirst = null;
+  let snapshotAfterPush = null;
+  const sender = new RawFramePipeSender({
+    frameBytes,
+    headerBytes: 0,
+    batchFrames: 2,
+    maxInFlight: 2,
+    deduplicate: false,
+    async sendBatch(payload) {
+      if (!capturedFirst) {
+        capturedFirst = payload;
+        await firstGate;
+        snapshotAfterPush = Array.from(payload);
+      }
+    },
+    async sendRepeat() {},
+  });
+
+  const f1 = sender.acquireSingle();
+  f1.fill(11);
+  await sender.pushFrame(f1);
+  // Direct flush emits f1 via the zero-copy single-frame path while sendBatch awaits firstGate.
+  await sender.flushPendingFrames();
+  assert.equal(capturedFirst, f1);
+
+  const f2 = sender.acquireSingle();
+  f2.fill(22);
+  await sender.pushFrame(f2);
+  // Acquiring f3 must NOT reuse f1 while sendBatch(f1) is still in-flight.
+  const f3 = sender.acquireSingle();
+  assert.notEqual(f3, f1, "in-flight zero-copy lastFrame must not be recycled into singlePool");
+  f3.fill(33);
+  releaseFirst();
+  await sender.pushFrame(f3);
+  await sender.finish();
+  assert.deepEqual(snapshotAfterPush, new Array(frameBytes).fill(11));
+});
+
 test("RawFramePipeSender propagates async sendBatch errors on finish", async () => {
   const frameBytes = 24;
   const sender = new RawFramePipeSender({

@@ -116,10 +116,13 @@ export class RawFramePipeSender {
     this.inFlightSends = new Set();
     // Serialize transport calls strictly FIFO so a delayed batch (e.g. WS waitDrain macrotask or
     // slow HTTP POST) can never be overtaken by later microtask batches.
+    // With `sendChain` serializing transport calls strictly FIFO, `maxInFlight` bounds queued pre-copy depth
+    // rather than concurrent transport uploads.
     this.sendChain = Promise.resolve();
     this.pipelineError = null;
     this.lastFrame = null;
     this.lastFrameInPending = false;
+    this.lastFrameInFlight = false;
     this.pendingRepeatCount = 0;
     this.frameCount = 0;
     this.repeatedFrameCount = 0;
@@ -151,7 +154,10 @@ export class RawFramePipeSender {
     if (frames.length === 1 && this.headerBytes === 0) {
       const single = frames[0];
       const isLastRef = single === this.lastFrame;
-      if (isLastRef) this.lastFrameInPending = false;
+      if (isLastRef) {
+        this.lastFrameInPending = false;
+        this.lastFrameInFlight = true;
+      }
       const sendTask = this.sendChain
         .then(() => {
           if (this.disposed || this.pipelineError) return;
@@ -161,7 +167,12 @@ export class RawFramePipeSender {
           this.pipelineError ??= error instanceof Error ? error : new Error(String(error));
         })
         .finally(() => {
-          if (!isLastRef) this.pool.releaseSingle(single);
+          if (isLastRef) {
+            if (single !== this.lastFrame) this.pool.releaseSingle(single);
+            else this.lastFrameInFlight = false;
+          } else {
+            this.pool.releaseSingle(single);
+          }
           this.inFlightSends.delete(sendTask);
         });
       this.sendChain = sendTask;
@@ -250,11 +261,12 @@ export class RawFramePipeSender {
       await this.flushPendingRepeats();
       if (this.disposed) return false;
     }
-    if (this.lastFrame && !this.lastFrameInPending) {
+    if (this.lastFrame && !this.lastFrameInPending && !this.lastFrameInFlight) {
       this.pool.releaseSingle(this.lastFrame);
     }
     this.lastFrame = frame;
     this.lastFrameInPending = true;
+    this.lastFrameInFlight = false;
     this.pendingFrames.push(frame);
     this.frameCount += 1;
     if (this.pendingFrames.length >= this.batchFrames) {
@@ -294,6 +306,7 @@ export class RawFramePipeSender {
     } finally {
       this.lastFrame = null;
       this.lastFrameInPending = false;
+      this.lastFrameInFlight = false;
       this.pendingFrames.length = 0;
       this.pool.dispose();
     }
@@ -304,6 +317,7 @@ export class RawFramePipeSender {
     this.pendingRepeatCount = 0;
     this.lastFrame = null;
     this.lastFrameInPending = false;
+    this.lastFrameInFlight = false;
     this.pendingFrames.length = 0;
     this.pool.dispose();
     if (this.inFlightSends.size > 0) {
