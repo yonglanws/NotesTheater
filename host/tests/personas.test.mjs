@@ -69,6 +69,7 @@ test("built-in personas do not leak EXTRA_NAME_KEYS aliases from body mentions o
   assert.ok(byName.get("泽海奏多").aliases.includes("sub_kanata"));
   assert.ok(byName.get("泽海奏多").aliases.includes("kanata"));
   assert.ok(byName.get("藤都子").aliases.includes("富士见夜子"));
+  assert.ok(byName.get("藤都子").aliases.includes("夜子老师"));
   assert.ok(byName.get("长崎素世").aliases.includes("长崎爽世"));
   assert.ok(byName.get("三角初华").aliases.includes("三角初音"));
   assert.ok(byName.get("墨提斯").aliases.includes("sub_mortis"));

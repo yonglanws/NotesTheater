@@ -55,7 +55,7 @@ const IDENTITY_PATTERNS = [
  * Strip speaker-identity, age, gender, and base-timbre terms from an Irodori delivery caption,
  * and cap its length/clause count so conditioning stays focused on prosody and emotion.
  */
-export const sanitizeIrodoriCaption = (caption, { maxChars = 120, maxClauses = 4 } = {}) => {
+export const sanitizeIrodoriCaption = (caption, { maxChars = 120, maxClauses = 4, requireKanaForCjk = false } = {}) => {
   let out = String(caption ?? "").replace(/\r\n?/g, " ").trim();
   if (!out) return "";
 
@@ -73,6 +73,10 @@ export const sanitizeIrodoriCaption = (caption, { maxChars = 120, maxClauses = 4
     .trim();
 
   if (!out) return "";
+  // Drop hallucinated Chinese-only captions (Han characters with zero Japanese kana) when requested for Irodori-TTS.
+  if (requireKanaForCjk && /\p{Script=Han}/u.test(out) && !/[ぁ-んァ-ヶ]/u.test(out)) {
+    return "";
+  }
 
   // Cap to at most `maxClauses` clauses when separated by Japanese punctuation.
   if (maxClauses > 0) {

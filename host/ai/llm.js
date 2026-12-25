@@ -61,11 +61,13 @@ export class LLMClient {
     if (!map || typeof map !== "object") return null;
     const key = String(stage || "").trim();
     if (key) {
-      if (map[key] && typeof map[key] === "object") return map[key];
-      const base = key.replace(/-retry$/, "");
-      if (base !== key && map[base] && typeof map[base] === "object") return map[base];
+      if (Object.hasOwn(map, key) && map[key] && typeof map[key] === "object") return map[key];
+      const base = key.replace(/^agent-/, "").replace(/-(?:retry|repair)$/, "");
+      if (base && base !== key && Object.hasOwn(map, base) && map[base] && typeof map[base] === "object") {
+        return map[base];
+      }
     }
-    return map["*"] && typeof map["*"] === "object" ? map["*"] : null;
+    return Object.hasOwn(map, "*") && map["*"] && typeof map["*"] === "object" ? map["*"] : null;
   }
 
   chainFor(stage) {
@@ -85,7 +87,8 @@ export class LLMClient {
   }
 
   _extraBodyFor(model, stage) {
-    const byModel = this.config.modelExtraBody?.[model];
+    const rawMap = this.config.modelExtraBody;
+    const byModel = rawMap && typeof rawMap === "object" && Object.hasOwn(rawMap, model) ? rawMap[model] : null;
     const byStage = this.stageOverride(stage)?.extraBody;
     return {
       ...(byModel && typeof byModel === "object" ? byModel : {}),
@@ -214,12 +217,18 @@ export class LLMClient {
     }
     // OpenAI-compatible thinking control; new-api maps it to the provider's own reasoning budget.
     // Precedence: explicit call opt > stage reasoningEffort > extraBody.reasoning_effort > global reasoningEffort.
+    // An explicit empty extraBody.reasoning_effort omits the field instead of sending "" to the gateway.
     const callEffort = String(opts.reasoningEffort ?? "").trim();
     const stageEffort = String(stageOverride?.reasoningEffort ?? "").trim();
     const globalEffort = String(this.config.reasoningEffort ?? "").trim();
+    const hasExtraEffort = Object.hasOwn(extraBody, "reasoning_effort");
+    const extraEffort = hasExtraEffort ? String(extraBody.reasoning_effort ?? "").trim() : "";
     if (callEffort) body.reasoning_effort = callEffort;
     else if (stageEffort) body.reasoning_effort = stageEffort;
-    else if (body.reasoning_effort === undefined && globalEffort) body.reasoning_effort = globalEffort;
+    else if (hasExtraEffort) {
+      if (extraEffort) body.reasoning_effort = extraEffort;
+      else delete body.reasoning_effort;
+    } else if (globalEffort) body.reasoning_effort = globalEffort;
     const headers = { "content-type": "application/json", accept: "application/json" };
     if (this.config.apiKey) headers.authorization = `Bearer ${this.config.apiKey}`;
     let response, text;
@@ -288,7 +297,15 @@ export class LLMClient {
     try {
       return await this.chat(messages, { ...opts, json: true });
     } catch (e) {
-      if (e instanceof LLMError && e.status >= 400 && e.status < 500 && e.status !== 401 && e.status !== 429) {
+      if (
+        e instanceof LLMError &&
+        e.status >= 400 &&
+        e.status < 500 &&
+        e.status !== 401 &&
+        e.status !== 403 &&
+        e.status !== 404 &&
+        e.status !== 429
+      ) {
         return this.chat(messages, { ...opts, json: false });
       }
       throw e;

@@ -719,11 +719,12 @@ export const loadConfig = ({ file = undefined, logger = console, platform = proc
     return out;
   };
   cfg.llm.fallbackModels = normalizeModelList(cfg.llm.fallbackModels, "llm.fallbackModels");
+  const isUnsafeMapKey = (k) => k === "__proto__" || k === "constructor" || k === "prototype";
   const cleanExtraBodyMap = {};
   if (isObj(cfg.llm.modelExtraBody)) {
     for (const [modelName, body] of Object.entries(cfg.llm.modelExtraBody)) {
       const name = String(modelName).trim();
-      if (!name) continue;
+      if (!name || isUnsafeMapKey(name)) continue;
       if (!isObj(body)) {
         errors.push({ path: `llm.modelExtraBody.${modelName}`, message: "expected a mapping" });
         continue;
@@ -736,7 +737,7 @@ export const loadConfig = ({ file = undefined, logger = console, platform = proc
   if (isObj(cfg.llm.stageModels)) {
     for (const [stageName, raw] of Object.entries(cfg.llm.stageModels)) {
       const key = String(stageName).trim();
-      if (!key) continue;
+      if (!key || isUnsafeMapKey(key)) continue;
       if (!isObj(raw)) {
         errors.push({ path: `llm.stageModels.${stageName}`, message: "expected a mapping" });
         continue;
@@ -756,7 +757,7 @@ export const loadConfig = ({ file = undefined, logger = console, platform = proc
           entry.fallbackModels = normalizeModelList(raw.fallbackModels, `llm.stageModels.${key}.fallbackModels`);
         }
       }
-      if (raw.extraBody !== undefined) {
+      if (raw.extraBody !== undefined && raw.extraBody !== null) {
         if (!isObj(raw.extraBody)) {
           errors.push({ path: `llm.stageModels.${key}.extraBody`, message: "expected a mapping" });
         } else {

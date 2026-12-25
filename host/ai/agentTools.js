@@ -1208,7 +1208,7 @@ export const runAgenticStoryGeneration = async ({
       const vdStart = Date.now();
       const vdAnswer = await llm.json(
         buildVoiceDirectionMessages({ plan: vdPlan, doc, request, config }),
-        { signal, label: "agent-voice-direction" },
+        { signal, label: "agent-voice-direction", stage: "voice-direction" },
       );
       if (vdAnswer?.usage) usages.push({ stage: "voice-direction", ...vdAnswer.usage });
       stages.push({

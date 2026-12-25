@@ -18,7 +18,7 @@ for (const [key, cname] of Object.entries(CLOUD_CHARACTER_NAMES)) {
 const EXTRA_NAME_KEYS = {
   "长崎爽世": ["soyo"],
   "三角初音": ["uika"],
-  "富士见夜子": ["miyako"],
+  "富士见夜子": ["miyako", "夜子老师"],
   "夜子老师": ["miyako"],
   "墨提斯": ["sub_mortis", "mortis"],
   "薇欧拉": ["sub_viola", "viola"],
@@ -400,13 +400,13 @@ export const extractPersonaAliases = (text, name, file = "") => {
     }
     const explicitAliases = new Set([baseName]);
     if (nameLine.includes("亦作")) {
-      for (const m of nameLine.matchAll(/亦作\s*([\u4e00-\u9fff]{2,6})/g)) {
+      for (const m of nameLine.matchAll(/亦作\s*["“「『']?([\u4e00-\u9fff]{2,6})["”」』']?/g)) {
         out.add(m[1]);
         explicitAliases.add(m[1]);
       }
     }
     if (nameLine.includes("真名")) {
-      for (const m of nameLine.matchAll(/真名\s*([\u4e00-\u9fff]{2,6})/g)) {
+      for (const m of nameLine.matchAll(/真名\s*["“「『']?([\u4e00-\u9fff]{2,6})["”」』']?/g)) {
         out.add(m[1]);
         explicitAliases.add(m[1]);
       }

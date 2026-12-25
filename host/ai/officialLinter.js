@@ -549,6 +549,20 @@ export const syncBeatEmotionContinuity = (doc, { catalog = null, prompt = "" } =
     if ("frameStop" in b) frameOpen = false;
     if ("postEffect" in b && (b.postEffect || b.effect)) postEffectOpen = true;
     if ("postEffectStop" in b) postEffectOpen = false;
+    if ("fade" in b && b.fade === "out" && i < doc.beats.length - 1) {
+      // Close lingering flashback frame/postEffect behind the solid fade curtain so the next scene/reality fades in clean.
+      let insertAt = i + 1;
+      if (frameOpen) {
+        doc.beats.splice(insertAt++, 0, { frameStop: true });
+        frameOpen = false;
+        fixes.push(`beat ${i}: closed dangling frame behind fade-out`);
+      }
+      if (postEffectOpen) {
+        doc.beats.splice(insertAt++, 0, { postEffectStop: true });
+        postEffectOpen = false;
+        fixes.push(`beat ${i}: closed dangling postEffect behind fade-out`);
+      }
+    }
 
     if ("action" in b) {
       const cid = b.action;

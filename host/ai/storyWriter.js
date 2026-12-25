@@ -259,7 +259,7 @@ const normalize = (raw, { catalog, request, config }) => {
           if (trimmed) b.ttsText = trimmed; else delete b.ttsText;
         }
         if (typeof b.ttsCaption === "string") {
-          const clean = sanitizeIrodoriCaption(b.ttsCaption);
+          const clean = sanitizeIrodoriCaption(b.ttsCaption, { requireKanaForCjk: true });
           if (clean) b.ttsCaption = clean; else delete b.ttsCaption;
         }
         if (typeof b.ttsSpeed === "number" && Number.isFinite(b.ttsSpeed)) {
@@ -1139,7 +1139,7 @@ const generateStaged = async ({
     logger.warn?.(`storyboard has ${problems.length} problem(s); repair ${round + 1}/${rounds}: ` +
       problems.slice(0, 3).map((p) => `${p.path || "/"} ${p.code}`).join("; "));
     const repaired = await ask(buildStoryboardRepairMessages({ plan, dialogue, storyboard, problems, catalog, request,
-      config }), "storyboard-repair").catch((e) => failed("修正分镜", e));
+      config }), "storyboard-repair", { stage: "storyboard" }).catch((e) => failed("修正分镜", e));
     const next = extractJson(repaired.content);
     if (!isObj(next)) throw new StoryWriterError("AI 修正结果不是 JSON 对象", { details: repaired.content.slice(0, 1000) });
     storyboard = next;

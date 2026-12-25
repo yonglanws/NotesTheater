@@ -3002,7 +3002,14 @@ export const normalizeVoiceDirection = ({ raw, doc, warnings = [] } = {}) => {
     if (!target || matched.has(target.beatIndex)) continue;
 
     const emotion = typeof entry.emotion === "string" ? s(entry.emotion) : "";
-    const ttsCaption = typeof entry.ttsCaption === "string" ? sanitizeIrodoriCaption(entry.ttsCaption) : "";
+    const cleanedCaption = typeof entry.ttsCaption === "string" ? sanitizeIrodoriCaption(entry.ttsCaption) : "";
+    const ttsCaption = cleanedCaption ? sanitizeIrodoriCaption(cleanedCaption, { requireKanaForCjk: true }) : "";
+    if (cleanedCaption && !ttsCaption) {
+      warnings.push({
+        code: "nonJapaneseTtsCaption",
+        message: `line ${target.id}: dropped non-Japanese ttsCaption "${cleanedCaption}"`,
+      });
+    }
     const specialScene = entry.specialScene === true || String(entry.specialScene || "").trim().toLowerCase() === "true";
     const ttsSpeed = entry.ttsSpeed !== undefined && entry.ttsSpeed !== null && entry.ttsSpeed !== ""
       ? clampIrodoriSpeed(entry.ttsSpeed, { specialScene })
@@ -3312,7 +3319,7 @@ export const applyDirectorReviewPatches = ({ doc, review, catalog = null, warnin
         beat.actions = cleanActs.slice(0, 2);
         touched = true;
       } else if (k === "ttsCaption") {
-        beat.ttsCaption = sanitizeIrodoriCaption(String(v || ""));
+        beat.ttsCaption = sanitizeIrodoriCaption(String(v || ""), { requireKanaForCjk: true });
         touched = true;
       } else if (k === "ttsSpeed") {
         beat.ttsSpeed = clampIrodoriSpeed(v);

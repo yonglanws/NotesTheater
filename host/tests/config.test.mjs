@@ -251,6 +251,11 @@ test("llm fallbackModels, modelExtraBody, and stageModels load cleanly without u
     "      reasoningEffort: medium",
     "    bad-stage:",
     "      unknownOpt: 1",
+    "    clear-stage:",
+    "      extraBody: null",
+    "      model: ''",
+    "    constructor:",
+    "      reasoningEffort: low",
   ].join("\n"));
   const cfg = loadConfig({ file });
   assert.equal(cfg.issues.errors.length, 0);
@@ -262,6 +267,8 @@ test("llm fallbackModels, modelExtraBody, and stageModels load cleanly without u
     maxTokens: 16384,
   });
   assert.deepEqual(cfg.llm.stageModels["*"], { reasoningEffort: "medium" });
+  assert.deepEqual(cfg.llm.stageModels["clear-stage"], {});
+  assert.equal(Object.hasOwn(cfg.llm.stageModels, "constructor"), false);
   assert.equal(cfg.issues.warnings.length, 1);
   assert.equal(cfg.issues.warnings[0].path, "llm.stageModels.bad-stage.unknownOpt");
 });

@@ -427,6 +427,15 @@ test("sanitizeIrodoriCaption strips speaker-identity/age/gender/timbre words and
     "みたいに優しく話している。",
   );
   assert.equal(sanitizeIrodoriCaption("若い女性"), "");
+  assert.equal(sanitizeIrodoriCaption("声音低沉轻缓地", { requireKanaForCjk: true }), "");
+  assert.equal(
+    sanitizeIrodoriCaption("少し照れながら話している。", { requireKanaForCjk: true }),
+    "少し照れながら話している。",
+  );
+  assert.equal(
+    sanitizeIrodoriCaption("calm and warm delivery", { requireKanaForCjk: true }),
+    "calm and warm delivery",
+  );
   const longCap = "一、二、三、四、五、六。";
   assert.equal(sanitizeIrodoriCaption(longCap, { maxClauses: 4 }), "一、二、三、四、");
 });

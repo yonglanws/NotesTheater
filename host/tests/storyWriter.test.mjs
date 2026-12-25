@@ -1660,6 +1660,16 @@ test("voiceDirection prompt aligns with Live2D expressions, normalizer caps spec
   // Graceful fallback on completely empty/invalid direction
   const empty = normalizeVoiceDirection({ raw: null, doc });
   assert.equal(empty.applied, 0);
+
+  // Chinese-only hallucinated caption is dropped with a warning instead of passed to Irodori-TTS
+  const cnWarnings = [];
+  const cnRes = normalizeVoiceDirection({
+    raw: { lines: [{ id: "L1", emotion: "温柔", ttsCaption: "声音低沉轻缓地", ttsSpeed: 1.02 }] },
+    doc: { beats: [{ say: "a", text: "你好" }] },
+    warnings: cnWarnings,
+  });
+  assert.equal(cnRes.entries[0].ttsCaption, undefined);
+  assert.ok(cnWarnings.some((w) => w.code === "nonJapaneseTtsCaption"));
 });
 
 test("staged pipeline runs Pass A/B adaptive RAG, grounds stages, attaches meta.rag, and runs surgical dialogue polish", async () => {

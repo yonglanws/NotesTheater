@@ -261,9 +261,31 @@ describe("MSST beta4 optimizations & fixes ported to ournotes-player", () => {
     assert.equal(doc.beats[2].expression, undefined);
   });
 
+  test("repairActingHygieneInvariants closes dangling frame and postEffect behind fade-out transitions", () => {
+    const doc = {
+      cast: { a: { model: "m_a", name: "A" } },
+      beats: [
+        { scene: "s1", positions: { a: "center" } },
+        { say: "a", text: "梦境", postEffect: "adv_effect_posteffect_reminiscence2", frame: "adv_frame_fog" },
+        { fade: "out", fadeRule: "0005", fadeColor: "#FFFFFF" },
+        { positions: { a: "left" } },
+        { fade: "in", fadeRule: "0005", fadeColor: "#FFFFFF" },
+        { say: "a", text: "醒来了" },
+      ],
+    };
+    const res = repairActingHygieneInvariants(doc, { catalog: { models: [{ id: "m_a", motions: ["mtn_idle01"], expressions: ["exp_idle01"] }] } });
+    assert.ok(res.fixes.some((f) => f.includes("closed dangling frame behind fade-out")));
+    assert.ok(res.fixes.some((f) => f.includes("closed dangling postEffect behind fade-out")));
+    const fadeOutIdx = doc.beats.findIndex((b) => b.fade === "out");
+    const fadeInIdx = doc.beats.findIndex((b) => b.fade === "in");
+    const between = doc.beats.slice(fadeOutIdx + 1, fadeInIdx);
+    assert.ok(between.some((b) => b.frameStop === true), "frameStop inserted behind fade-out curtain");
+    assert.ok(between.some((b) => b.postEffectStop === true), "postEffectStop inserted behind fade-out curtain");
+  });
+
   test("GpuYuv420Converter.tryCreateShared flips Y for copyTexSubImage2D, matches RGB8 for alpha:false, and restores GL state", async () => {
     const { GpuYuv420Converter } = await import("../render/gpuYuv420.js");
-    const calls = { copyTex: 0, texSubImage: 0, restoredVp: null, restoredFbo: null, srcTexFormats: [] };
+    const calls = { copyTex: 0, texSubImage: 0, restoredVp: null, restoredFbo: null, srcTexFormats: [], pixelStores: [], copyErr: 0 };
     const prevFbo = { tag: "fbo" };
     const prevProg = { tag: "prog" };
     const prevVao = { tag: "vao" };
@@ -271,6 +293,7 @@ describe("MSST beta4 optimizations & fixes ported to ournotes-player", () => {
     const prevPbo = { tag: "pbo" };
     const prevVp = new Int32Array([0, 0, 1300, 600]);
     const uniforms = {};
+    const packState = { 42: 1, 43: 64, 44: 2, 45: 3 };
     let ctxAlpha = false;
     const gl = {
       VERTEX_SHADER: 1, FRAGMENT_SHADER: 2, COMPILE_STATUS: 3, LINK_STATUS: 4,
@@ -283,6 +306,7 @@ describe("MSST beta4 optimizations & fixes ported to ournotes-player", () => {
       FRAMEBUFFER_BINDING: 31, VIEWPORT: 32, CURRENT_PROGRAM: 33, VERTEX_ARRAY_BINDING: 34,
       ACTIVE_TEXTURE: 35, TEXTURE_BINDING_2D: 36, PIXEL_PACK_BUFFER_BINDING: 37, COLOR_WRITEMASK: 38,
       ARRAY_BUFFER_BINDING: 39, RGB: 40, RGB8: 41,
+      PACK_ALIGNMENT: 42, PACK_ROW_LENGTH: 43, PACK_SKIP_PIXELS: 44, PACK_SKIP_ROWS: 45, NO_ERROR: 0,
       getContextAttributes: () => ({ alpha: ctxAlpha }),
       createShader: () => ({}), shaderSource: () => {}, compileShader: () => {},
       getShaderParameter: () => true, deleteShader: () => {},
@@ -300,7 +324,7 @@ describe("MSST beta4 optimizations & fixes ported to ournotes-player", () => {
       createFramebuffer: () => ({}), bindFramebuffer: (_t, f) => { calls.restoredFbo = f; },
       framebufferTexture2D: () => {}, checkFramebufferStatus: () => 8, deleteFramebuffer: () => {},
       activeTexture: () => {},
-      copyTexSubImage2D: () => { calls.copyTex++; },
+      copyTexSubImage2D: () => { calls.copyTex++; calls.copyErr = 1282; },
       texSubImage2D: () => { calls.texSubImage++; },
       viewport: (x, y, w, h) => { calls.restoredVp = [x, y, w, h]; },
       useProgram: () => {},
@@ -308,6 +332,15 @@ describe("MSST beta4 optimizations & fixes ported to ournotes-player", () => {
       uniform1f: (k, v) => { uniforms[k] = v; },
       drawArrays: () => {},
       readPixels: () => {},
+      pixelStorei: (pname, val) => {
+        calls.pixelStores.push([pname, val]);
+        packState[pname] = val;
+      },
+      getError: () => {
+        const e = calls.copyErr;
+        calls.copyErr = 0;
+        return e;
+      },
       fenceSync: () => ({}), flush: () => {}, finish: () => {}, deleteSync: () => {},
       clientWaitSync: () => 23,
       getBufferSubData: () => {},
@@ -323,25 +356,35 @@ describe("MSST beta4 optimizations & fixes ported to ournotes-player", () => {
         if (p === 37) return prevPbo;
         if (p === 38) return [true, true, true, true];
         if (p === 39) return null;
+        if (p in packState) return packState[p];
         return null;
       },
     };
-    const conv = GpuYuv420Converter.tryCreateShared(gl, 16, 16, { pboCount: 2, pixelFormat: "nv12" });
-    assert.ok(conv && conv.isSharedContext === true && conv.pixelFormat === "nv12");
-    assert.deepEqual(calls.srcTexFormats[0], [gl.RGB8, gl.RGB]);
-    conv.convertSync(null);
-    assert.equal(calls.copyTex, 1);
-    assert.equal(calls.texSubImage, 0);
-    assert.equal(uniforms.uFlipY, 1);
-    assert.deepEqual(calls.restoredVp, [0, 0, 1300, 600]);
-    assert.equal(calls.restoredFbo, prevFbo);
-    conv.dispose();
+    const warnings = [];
+    const origWarn = console.warn;
+    console.warn = (...args) => warnings.push(args.join(" "));
+    try {
+      const conv = GpuYuv420Converter.tryCreateShared(gl, 16, 16, { pboCount: 2, pixelFormat: "nv12" });
+      assert.ok(conv && conv.isSharedContext === true && conv.pixelFormat === "nv12");
+      assert.deepEqual(calls.srcTexFormats[0], [gl.RGB8, gl.RGB]);
+      conv.convertSync(null);
+      assert.equal(calls.copyTex, 1);
+      assert.equal(calls.texSubImage, 0);
+      assert.equal(uniforms.uFlipY, 1);
+      assert.deepEqual(calls.restoredVp, [0, 0, 1300, 600]);
+      assert.equal(calls.restoredFbo, prevFbo);
+      assert.deepEqual(packState, { 42: 1, 43: 64, 44: 2, 45: 3 }, "PACK_* state must be restored");
+      assert.ok(warnings.some((w) => w.includes("copyTexSubImage2D") && w.includes("1282")), "first copyTexSubImage2D GL error must warn");
+      conv.dispose();
 
-    ctxAlpha = true;
-    calls.srcTexFormats.length = 0;
-    const convAlpha = GpuYuv420Converter.tryCreateShared(gl, 16, 16, { pboCount: 2, pixelFormat: "nv12" });
-    assert.ok(convAlpha);
-    assert.deepEqual(calls.srcTexFormats[0], [gl.RGBA8, gl.RGBA]);
-    convAlpha.dispose();
+      ctxAlpha = true;
+      calls.srcTexFormats.length = 0;
+      const convAlpha = GpuYuv420Converter.tryCreateShared(gl, 16, 16, { pboCount: 2, pixelFormat: "nv12" });
+      assert.ok(convAlpha);
+      assert.deepEqual(calls.srcTexFormats[0], [gl.RGBA8, gl.RGBA]);
+      convAlpha.dispose();
+    } finally {
+      console.warn = origWarn;
+    }
   });
 });

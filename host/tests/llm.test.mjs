@@ -231,3 +231,59 @@ test("LLMClient supports stageModels, modelExtraBody, and fallbackModels matchin
     globalThis.fetch = realFetch;
   }
 });
+
+test("LLMClient stageOverride strips agent-/-repair, omits empty extraBody reasoning_effort, and json() skips 403/404 retries", async () => {
+  const bodies = [];
+  let mode = "ok";
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = async (_url, opts) => {
+    const body = JSON.parse(opts.body);
+    bodies.push(body);
+    if (mode === "403") return new Response("forbidden", { status: 403 });
+    if (mode === "404") return new Response("not found", { status: 404 });
+    return new Response(JSON.stringify({
+      choices: [{ message: { content: '{"ok":true}' }, finish_reason: "stop" }],
+    }), { status: 200 });
+  };
+  try {
+    const client = new LLMClient({
+      enabled: true,
+      baseUrl: "https://api.example.com/v1",
+      model: "primary",
+      fallbackModels: ["backup"],
+      reasoningEffort: "high",
+      modelExtraBody: {
+        primary: { reasoning_effort: "" },
+      },
+      stageModels: {
+        storyboard: { model: "sb-model", reasoningEffort: "medium", maxTokens: 24576 },
+        "voice-direction": { model: "vd-model", reasoningEffort: "low" },
+      },
+      apiKey: "k",
+      retries: 0,
+    }, { logger: quietLogger() });
+
+    await client.chat([{ role: "user", content: "sb" }], { label: "storyboard-repair" });
+    await client.chat([{ role: "user", content: "vd" }], { label: "agent-voice-direction" });
+    await client.chat([{ role: "user", content: "empty" }], { label: "cast" });
+    assert.equal(bodies[0].model, "sb-model");
+    assert.equal(bodies[0].reasoning_effort, "medium");
+    assert.equal(bodies[0].max_tokens, 24576);
+    assert.equal(bodies[1].model, "vd-model");
+    assert.equal(bodies[1].reasoning_effort, "low");
+    assert.equal("reasoning_effort" in bodies[2], false, "explicit empty extraBody reasoning_effort must be omitted");
+    assert.equal(client.stageOverride("toString"), null);
+
+    bodies.length = 0;
+    mode = "403";
+    await assert.rejects(() => client.json([{ role: "user", content: "x" }], { label: "cast" }), (e) => e.status === 403);
+    assert.equal(bodies.length, 1, "json() must not retry 403 without response_format");
+
+    bodies.length = 0;
+    mode = "404";
+    await assert.rejects(() => client.json([{ role: "user", content: "x" }], { label: "cast" }), (e) => e.status === 404);
+    assert.equal(bodies.length, 2, "json() must not rerun the fallback chain on 404");
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+});
