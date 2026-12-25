@@ -128,6 +128,40 @@ test("RawFramePipeSender reuses single/batch buffers, deduplicates, and coalesce
   assert.deepEqual(timeline, [1, 2, 3, 4, 5, 6, 7, 8, "repeat:4", "repeat:1", 9, "repeat:2"]);
 });
 
+test("RawFramePipeSender preserves strict FIFO batch order even when maxInFlight > 1 and earlier batches stall", async () => {
+  const frameBytes = 16;
+  const order = [];
+  let releaseFirst;
+  const firstGate = new Promise((r) => { releaseFirst = r; });
+  const sender = new RawFramePipeSender({
+    frameBytes,
+    batchFrames: 2,
+    maxInFlight: 2,
+    deduplicate: false,
+    async sendBatch(payload, count) {
+      const tags = [];
+      for (let i = 0; i < count; i++) tags.push(payload[i * frameBytes]);
+      if (tags[0] === 1) await firstGate;
+      order.push(...tags);
+    },
+    async sendRepeat() {},
+  });
+  for (let tag = 1; tag <= 5; tag++) {
+    const buf = sender.acquireSingle();
+    buf.fill(tag);
+    await sender.pushFrame(buf);
+  }
+  const buf6 = sender.acquireSingle();
+  buf6.fill(6);
+  const p6 = sender.pushFrame(buf6);
+  await new Promise((r) => setTimeout(r, 15));
+  assert.deepEqual(order, [], "later batches must not overtake a stalled earlier batch");
+  releaseFirst();
+  await p6;
+  await sender.finish();
+  assert.deepEqual(order, [1, 2, 3, 4, 5, 6]);
+});
+
 test("RawFramePipeSender propagates async sendBatch errors on finish", async () => {
   const frameBytes = 24;
   const sender = new RawFramePipeSender({

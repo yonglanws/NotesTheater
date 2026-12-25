@@ -114,6 +114,9 @@ export class RawFramePipeSender {
     });
     this.pendingFrames = [];
     this.inFlightSends = new Set();
+    // Serialize transport calls strictly FIFO so a delayed batch (e.g. WS waitDrain macrotask or
+    // slow HTTP POST) can never be overtaken by later microtask batches.
+    this.sendChain = Promise.resolve();
     this.pipelineError = null;
     this.lastFrame = null;
     this.lastFrameInPending = false;
@@ -149,8 +152,11 @@ export class RawFramePipeSender {
       const single = frames[0];
       const isLastRef = single === this.lastFrame;
       if (isLastRef) this.lastFrameInPending = false;
-      const sendTask = Promise.resolve()
-        .then(() => this.sendBatch(single, 1))
+      const sendTask = this.sendChain
+        .then(() => {
+          if (this.disposed || this.pipelineError) return;
+          return this.sendBatch(single, 1);
+        })
         .catch((error) => {
           this.pipelineError ??= error instanceof Error ? error : new Error(String(error));
         })
@@ -158,6 +164,7 @@ export class RawFramePipeSender {
           if (!isLastRef) this.pool.releaseSingle(single);
           this.inFlightSends.delete(sendTask);
         });
+      this.sendChain = sendTask;
       this.inFlightSends.add(sendTask);
       return;
     }
@@ -178,8 +185,11 @@ export class RawFramePipeSender {
     const packetLen = this.headerBytes + totalBytes;
     const payload = packetLen === batchBuf.byteLength ? batchBuf : batchBuf.subarray(0, packetLen);
 
-    const sendTask = Promise.resolve()
-      .then(() => this.sendBatch(payload, frames.length))
+    const sendTask = this.sendChain
+      .then(() => {
+        if (this.disposed || this.pipelineError) return;
+        return this.sendBatch(payload, frames.length);
+      })
       .catch((error) => {
         this.pipelineError ??= error instanceof Error ? error : new Error(String(error));
       })
@@ -187,6 +197,7 @@ export class RawFramePipeSender {
         this.pool.releaseBatch(batchBuf);
         this.inFlightSends.delete(sendTask);
       });
+    this.sendChain = sendTask;
     this.inFlightSends.add(sendTask);
   }
 

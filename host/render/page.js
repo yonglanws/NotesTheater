@@ -642,7 +642,7 @@ const createRustWsPipeCapture = async ({
   const sender = new RawFramePipeSender({
     frameBytes: gpuYuv.frameByteLength,
     headerBytes: 16,
-    maxInFlight: 2,
+    maxInFlight: 1,
     deduplicate: true,
     writeHeader(packetBuf) {
       const dv = new DataView(packetBuf.buffer, packetBuf.byteOffset, 16);
@@ -716,7 +716,7 @@ const createRawHttpPipeCapture = ({ jobId, canvas, gl = null, width, height }) =
   const sender = new RawFramePipeSender({
     frameBytes: gpuYuv.frameByteLength,
     headerBytes: 0,
-    maxInFlight: 2,
+    maxInFlight: 1,
     deduplicate: true,
     async sendBatch(payload) {
       if (aborted) return;
