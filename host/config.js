@@ -53,7 +53,8 @@ const DEFAULTS = {
   story: { base: "", language: "", font: "sans", title: "", targetMinutes: 3, maxModels: 24, maxLines: 120,
            maxOnStage: 3, cast: [], personas: [], personaDirs: [] },
   llm: { enabled: true, baseUrl: "https://api.openai.com/v1", apiKeyEnv: "OURNOTES_LLM_API_KEY",
-         model: "gpt-4.1-mini", temperature: 0.85, maxTokens: 8192, timeoutMs: 120000, retries: 2,
+         model: "gpt-4.1-mini", fallbackModels: [], modelExtraBody: {}, stageModels: {},
+         temperature: 0.85, maxTokens: 8192, timeoutMs: 120000, retries: 2,
          concurrency: 2,
          repairRounds: 2, pipeline: "staged", agentMaxSteps: 10, polishDialogue: true,
          directorReview: false, condenseDialogue: true, agentFallbackToStaged: true,
@@ -176,16 +177,21 @@ const nearest = (key, known) => {
   return score <= 2 ? best : "";
 };
 
+const DYNAMIC_MAP_PATHS = new Set(["llm.modelExtraBody", "llm.stageModels"]);
+const STAGE_MODEL_SHAPE = { model: "", fallbackModels: [], extraBody: null, maxTokens: 0, temperature: 0, reasoningEffort: "" };
+
 // Recurses through the default shape. Arrays are values (their entries are validated by their owners), except that
 // an object inside an array is never walked here.
 const unknownKeys = (node, shape, prefix, out) => {
   for (const [key, value] of Object.entries(node || {})) {
+    const fullPath = `${prefix}${key}`;
     if (!(key in shape)) {
       const hint = nearest(key, Object.keys(shape));
-      out.push({ path: `${prefix}${key}`, message: `unknown setting${hint ? `; did you mean ${hint}?` : ""}` });
+      out.push({ path: fullPath, message: `unknown setting${hint ? `; did you mean ${hint}?` : ""}` });
       continue;
     }
-    if (isObj(value) && isObj(shape[key])) unknownKeys(value, shape[key], `${prefix}${key}.`, out);
+    if (DYNAMIC_MAP_PATHS.has(fullPath)) continue;
+    if (isObj(value) && isObj(shape[key])) unknownKeys(value, shape[key], `${fullPath}.`, out);
   }
 };
 
@@ -334,6 +340,9 @@ export const loadConfig = ({ file = undefined, logger = console, platform = proc
   }
   const ttsDisk = isObj(disk.tts) ? disk.tts : {};
   const llmDisk = isObj(disk.llm) ? disk.llm : {};
+  checkArray(llmDisk, "fallbackModels", "llm.fallbackModels", { errors });
+  checkObject(llmDisk, "modelExtraBody", "llm.modelExtraBody", { errors });
+  checkObject(llmDisk, "stageModels", "llm.stageModels", { errors });
   checkObject(llmDisk, "rag", "llm.rag", { errors });
   if (isObj(llmDisk.rag)) {
     for (const key of ["baseUrl", "apiKeyEnv", "model", "queryInstruct", "cacheDir", "language"]) {
@@ -695,6 +704,96 @@ export const loadConfig = ({ file = undefined, logger = console, platform = proc
   } else {
     cfg.llm.reasoningEffort = effort;
   }
+  const normalizeModelList = (raw, pathName) => {
+    if (!Array.isArray(raw)) return [];
+    const seen = new Set();
+    const out = [];
+    raw.forEach((entry, index) => {
+      if (typeof entry !== "string" || !entry.trim()) {
+        errors.push({ path: `${pathName}[${index}]`, message: "expected a non-empty model name string" });
+        return;
+      }
+      const name = entry.trim();
+      if (!seen.has(name)) { seen.add(name); out.push(name); }
+    });
+    return out;
+  };
+  cfg.llm.fallbackModels = normalizeModelList(cfg.llm.fallbackModels, "llm.fallbackModels");
+  const cleanExtraBodyMap = {};
+  if (isObj(cfg.llm.modelExtraBody)) {
+    for (const [modelName, body] of Object.entries(cfg.llm.modelExtraBody)) {
+      const name = String(modelName).trim();
+      if (!name) continue;
+      if (!isObj(body)) {
+        errors.push({ path: `llm.modelExtraBody.${modelName}`, message: "expected a mapping" });
+        continue;
+      }
+      cleanExtraBodyMap[name] = { ...body };
+    }
+  }
+  cfg.llm.modelExtraBody = cleanExtraBodyMap;
+  const cleanStageModels = {};
+  if (isObj(cfg.llm.stageModels)) {
+    for (const [stageName, raw] of Object.entries(cfg.llm.stageModels)) {
+      const key = String(stageName).trim();
+      if (!key) continue;
+      if (!isObj(raw)) {
+        errors.push({ path: `llm.stageModels.${stageName}`, message: "expected a mapping" });
+        continue;
+      }
+      unknownKeys(raw, STAGE_MODEL_SHAPE, `llm.stageModels.${key}.`, warnings);
+      const entry = {};
+      if (raw.model !== undefined) {
+        if (typeof raw.model === "string" && raw.model.trim()) entry.model = raw.model.trim();
+        else if (raw.model !== null && raw.model !== "") {
+          errors.push({ path: `llm.stageModels.${key}.model`, message: "expected a non-empty string" });
+        }
+      }
+      if (raw.fallbackModels !== undefined) {
+        if (!Array.isArray(raw.fallbackModels)) {
+          errors.push({ path: `llm.stageModels.${key}.fallbackModels`, message: "expected a list" });
+        } else {
+          entry.fallbackModels = normalizeModelList(raw.fallbackModels, `llm.stageModels.${key}.fallbackModels`);
+        }
+      }
+      if (raw.extraBody !== undefined) {
+        if (!isObj(raw.extraBody)) {
+          errors.push({ path: `llm.stageModels.${key}.extraBody`, message: "expected a mapping" });
+        } else {
+          entry.extraBody = { ...raw.extraBody };
+        }
+      }
+      if (raw.maxTokens !== undefined) {
+        const mt = num(raw.maxTokens, undefined);
+        if (mt === undefined || mt < 256) {
+          errors.push({ path: `llm.stageModels.${key}.maxTokens`, message: "expected a number >= 256" });
+        } else {
+          entry.maxTokens = Math.round(mt);
+        }
+      }
+      if (raw.temperature !== undefined) {
+        const temp = num(raw.temperature, undefined);
+        if (temp === undefined) {
+          errors.push({ path: `llm.stageModels.${key}.temperature`, message: "expected a number" });
+        } else {
+          entry.temperature = Math.max(0, Math.min(2, temp));
+        }
+      }
+      if (raw.reasoningEffort !== undefined) {
+        const se = String(raw.reasoningEffort || "").trim().toLowerCase();
+        if (se && !["minimal", "low", "medium", "high", "max"].includes(se)) {
+          warnings.push({
+            path: `llm.stageModels.${key}.reasoningEffort`,
+            message: `unknown thinking effort ${JSON.stringify(raw.reasoningEffort)}; use minimal, low, medium, high or max`,
+          });
+        } else if (se) {
+          entry.reasoningEffort = se;
+        }
+      }
+      cleanStageModels[key] = entry;
+    }
+  }
+  cfg.llm.stageModels = cleanStageModels;
   cfg.tts.concurrency = Math.max(1, Math.min(16, Math.round(num(cfg.tts.concurrency, 2))));
   cfg.tts.timeoutMs = Math.max(1000, num(cfg.tts.timeoutMs, 60000));
   cfg.tts.retries = Math.max(0, Math.min(5, Math.round(num(cfg.tts.retries, 1))));

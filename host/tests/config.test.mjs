@@ -225,3 +225,43 @@ test("server rateLimit defaults, env overrides, and bounds are enforced", async 
     assert.equal(cfg.server.rateLimitMax, 0);
   });
 });
+
+test("llm fallbackModels, modelExtraBody, and stageModels load cleanly without unknown-setting warnings", () => {
+  const file = path.join(tmpDir(), "config.yaml");
+  fs.writeFileSync(file, [
+    "tts: { enabled: false }",
+    "llm:",
+    "  model: gemini-4-helium",
+    "  reasoningEffort: high",
+    "  fallbackModels:",
+    "    - deepseek-v4.1-flash",
+    "    - deepseek-v4.1-flash",
+    "  modelExtraBody:",
+    "    gemini-4-helium:",
+    "      reasoning_effort: high",
+    "    deepseek-v4.1-flash:",
+    "      reasoning_effort: max",
+    "  stageModels:",
+    "    tts-translate:",
+    "      model: kimi-k3.2-flash",
+    "      extraBody:",
+    "        reasoning_effort: low",
+    "      maxTokens: 16384",
+    "    '*':",
+    "      reasoningEffort: medium",
+    "    bad-stage:",
+    "      unknownOpt: 1",
+  ].join("\n"));
+  const cfg = loadConfig({ file });
+  assert.equal(cfg.issues.errors.length, 0);
+  assert.deepEqual(cfg.llm.fallbackModels, ["deepseek-v4.1-flash"]);
+  assert.deepEqual(cfg.llm.modelExtraBody["deepseek-v4.1-flash"], { reasoning_effort: "max" });
+  assert.deepEqual(cfg.llm.stageModels["tts-translate"], {
+    model: "kimi-k3.2-flash",
+    extraBody: { reasoning_effort: "low" },
+    maxTokens: 16384,
+  });
+  assert.deepEqual(cfg.llm.stageModels["*"], { reasoningEffort: "medium" });
+  assert.equal(cfg.issues.warnings.length, 1);
+  assert.equal(cfg.issues.warnings[0].path, "llm.stageModels.bad-stage.unknownOpt");
+});

@@ -151,3 +151,83 @@ test("LLMClient timeout covers stalled response.text() body reads", async () => 
     globalThis.fetch = realFetch;
   }
 });
+
+test("LLMClient supports stageModels, modelExtraBody, and fallbackModels matching MSST precedence", async () => {
+  const bodies = [];
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = async (_url, opts) => {
+    const body = JSON.parse(opts.body);
+    bodies.push(body);
+    if (body.model === "gemini-4-helium" && body.response_format) {
+      return new Response("response_format unsupported", { status: 400 });
+    }
+    if (body.model === "gemini-4-helium") {
+      return new Response("quota exceeded", { status: 503 });
+    }
+    if (body.model === "bad-auth") {
+      return new Response("unauthorized", { status: 401 });
+    }
+    return new Response(JSON.stringify({
+      choices: [{ message: { content: '{"ok":true}' }, finish_reason: "stop" }],
+    }), { status: 200 });
+  };
+  try {
+    const client = new LLMClient({
+      enabled: true,
+      baseUrl: "https://api.example.com/v1",
+      model: "gemini-4-helium",
+      fallbackModels: ["deepseek-v4.1-flash"],
+      reasoningEffort: "high",
+      modelExtraBody: {
+        "gemini-4-helium": { reasoning_effort: "high" },
+        "deepseek-v4.1-flash": { reasoning_effort: "max" },
+      },
+      stageModels: {
+        "tts-translate": {
+          model: "kimi-k3.2-flash",
+          extraBody: { reasoning_effort: "low" },
+          maxTokens: 16384,
+        },
+        "dialogue": { maxTokens: 32768 },
+      },
+      apiKey: "k",
+      retries: 0,
+      maxTokens: 8192,
+      temperature: 0.85,
+    }, { logger: quietLogger() });
+
+    // 1. Stage override routes tts-translate to kimi-k3.2-flash with low reasoning effort and 16384 max_tokens.
+    const tr = await client.json([{ role: "user", content: "translate" }], { label: "tts-translate" });
+    assert.equal(tr.model, "kimi-k3.2-flash");
+    assert.equal(bodies[0].model, "kimi-k3.2-flash");
+    assert.equal(bodies[0].reasoning_effort, "low");
+    assert.equal(bodies[0].max_tokens, 16384);
+
+    // 2. -retry suffix inherits base stage override.
+    await client.chat([{ role: "user", content: "retry" }], { label: "dialogue-retry" });
+    assert.equal(bodies[1].model, "gemini-4-helium");
+    assert.equal(bodies[1].max_tokens, 32768);
+    assert.equal(bodies[1].reasoning_effort, "high");
+
+    // 3. json() strips response_format on primary first (no premature fallback), then falls back to deepseek with reasoning_effort=max.
+    bodies.length = 0;
+    const fb = await client.json([{ role: "user", content: "cast" }], { label: "cast" });
+    assert.equal(fb.model, "deepseek-v4.1-flash");
+    assert.equal(bodies.length, 3);
+    assert.equal(bodies[0].model, "gemini-4-helium");
+    assert.deepEqual(bodies[0].response_format, { type: "json_object" });
+    assert.equal(bodies[1].model, "gemini-4-helium");
+    assert.equal("response_format" in bodies[1], false);
+    assert.equal(bodies[2].model, "deepseek-v4.1-flash");
+    assert.equal(bodies[2].reasoning_effort, "max");
+
+    // 4. Auth failure (401) never switches to fallbackModels.
+    const authClient = new LLMClient({
+      enabled: true, baseUrl: "https://api.example.com/v1", model: "bad-auth",
+      fallbackModels: ["deepseek-v4.1-flash"], apiKey: "bad", retries: 0,
+    }, { logger: quietLogger() });
+    await assert.rejects(() => authClient.chat([{ role: "user", content: "hi" }]), (e) => e.status === 401);
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+});

@@ -50,6 +50,48 @@ export class LLMClient {
   get available() { return !!(this.config.enabled && this.config.model); }
   get activeRequests() { return this._active; }
   get waitingRequests() { return this._waiters.length; }
+  get stageNames() {
+    return this.config.stageModels && typeof this.config.stageModels === "object"
+      ? Object.keys(this.config.stageModels)
+      : [];
+  }
+
+  stageOverride(stage) {
+    const map = this.config.stageModels;
+    if (!map || typeof map !== "object") return null;
+    const key = String(stage || "").trim();
+    if (key) {
+      if (map[key] && typeof map[key] === "object") return map[key];
+      const base = key.replace(/-retry$/, "");
+      if (base !== key && map[base] && typeof map[base] === "object") return map[base];
+    }
+    return map["*"] && typeof map["*"] === "object" ? map["*"] : null;
+  }
+
+  chainFor(stage) {
+    const override = this.stageOverride(stage);
+    const entries = [
+      override?.model || this.config.model,
+      ...(Array.isArray(override?.fallbackModels) ? override.fallbackModels : []),
+      ...(Array.isArray(this.config.fallbackModels) ? this.config.fallbackModels : []),
+    ];
+    const seen = new Set();
+    const chain = [];
+    for (const entry of entries) {
+      const name = String(entry || "").trim();
+      if (name && !seen.has(name)) { seen.add(name); chain.push(name); }
+    }
+    return chain;
+  }
+
+  _extraBodyFor(model, stage) {
+    const byModel = this.config.modelExtraBody?.[model];
+    const byStage = this.stageOverride(stage)?.extraBody;
+    return {
+      ...(byModel && typeof byModel === "object" ? byModel : {}),
+      ...(byStage && typeof byStage === "object" ? byStage : {}),
+    };
+  }
 
   _acquire(signal) {
     if (signal?.aborted) return Promise.reject(signal.reason || new Error("aborted"));
@@ -78,7 +120,7 @@ export class LLMClient {
     }
   }
 
-  // messages: [{role, content}]; opts: {temperature, maxTokens, json, timeoutMs, signal, label}
+  // messages: [{role, content}]; opts: {temperature, maxTokens, json, timeoutMs, signal, label, stage, reasoningEffort}
   async chat(messages, opts = {}) {
     if (!this.available) throw new LLMError("LLM is not configured (llm.enabled / llm.model)");
     await this._acquire(opts.signal);
@@ -90,8 +132,32 @@ export class LLMClient {
   }
 
   async _chat(messages, opts) {
+    const stage = opts.stage ?? opts.label;
+    const chain = this.chainFor(stage);
+    let last = null;
+    for (let i = 0; i < chain.length; i++) {
+      const model = chain[i];
+      try {
+        return await this._chatWithModel(model, stage, messages, opts);
+      } catch (e) {
+        last = e;
+        if (opts.signal?.aborted) throw opts.signal.reason || e;
+        if (e instanceof LLMError && (e.status === 401 || e.status === 403 || e.toolCallingUnsupported)) throw e;
+        // Let llm.json() strip response_format on the primary model before falling back to another model.
+        if (opts.json && e instanceof LLMError && (e.status === 400 || e.status === 422)) throw e;
+        if (i >= chain.length - 1) throw e;
+        this.logger.warn?.(
+          `LLM ${stage ? `(${stage}) ` : ""}model ${model} failed (${e.message}); falling back to ${chain[i + 1]}`,
+        );
+      }
+    }
+    throw last;
+  }
+
+  async _chatWithModel(model, stage, messages, opts) {
     const retries = Math.max(0, Number(opts.retries ?? this.config.retries ?? 2));
-    const maxTokens = Math.max(256, Number(opts.maxTokens ?? this.config.maxTokens ?? 8192));
+    const stageOverride = this.stageOverride(stage);
+    const maxTokens = Math.max(256, Number(opts.maxTokens ?? stageOverride?.maxTokens ?? this.config.maxTokens ?? 8192));
     let last = null;
     for (let attempt = 0; attempt <= retries; attempt++) {
       if (opts.signal?.aborted) throw opts.signal.reason || new Error("aborted");
@@ -99,20 +165,20 @@ export class LLMClient {
       try {
         // A truncated answer (finish_reason=length) is retried with a bigger budget; the cap is only a guard
         // against an operator setting an absurd value, not a provider limit.
-        return await this._once(messages, attempt
+        return await this._once(model, stage, messages, attempt
           ? { ...opts, maxTokens: Math.min(131072, Math.round(maxTokens * (1 + attempt * 0.5))) }
-          : opts);
+          : { ...opts, maxTokens });
       } catch (e) {
         last = e;
         if (opts.signal?.aborted) throw opts.signal.reason || e;
         if (!(e instanceof LLMError) || !e.retryable || attempt === retries) throw e;
-        this.logger.warn?.(`LLM ${opts.label ? `(${opts.label}) ` : ""}attempt ${attempt + 1} failed: ${e.message}; retrying`);
+        this.logger.warn?.(`LLM ${stage ? `(${stage}) ` : ""}[${model}] attempt ${attempt + 1} failed: ${e.message}; retrying`);
       }
     }
     throw last;
   }
 
-  async _once(messages, opts) {
+  async _once(model, stage, messages, opts) {
     const timeout = Math.max(1000, Number(opts.timeoutMs ?? this.config.timeoutMs ?? 120000));
     const controller = new AbortController();
     const onAbort = () => controller.abort(opts.signal.reason || new Error("aborted"));
@@ -131,11 +197,14 @@ export class LLMClient {
       if (m.name != null) out.name = String(m.name);
       return out;
     });
+    const stageOverride = this.stageOverride(stage);
+    const extraBody = this._extraBodyFor(model, stage);
     const body = {
-      model: this.config.model,
+      ...extraBody,
+      model,
       messages: serializedMessages,
-      temperature: Number(opts.temperature ?? this.config.temperature ?? 0.85),
-      max_tokens: Math.max(256, Number(opts.maxTokens ?? this.config.maxTokens ?? 8192)),
+      temperature: Number(opts.temperature ?? stageOverride?.temperature ?? this.config.temperature ?? 0.85),
+      max_tokens: Math.max(256, Number(opts.maxTokens ?? stageOverride?.maxTokens ?? this.config.maxTokens ?? 8192)),
       stream: false,
     };
     if (opts.json) body.response_format = { type: "json_object" };
@@ -144,8 +213,13 @@ export class LLMClient {
       if (opts.toolChoice !== undefined) body.tool_choice = opts.toolChoice;
     }
     // OpenAI-compatible thinking control; new-api maps it to the provider's own reasoning budget.
-    const effort = String(opts.reasoningEffort ?? this.config.reasoningEffort ?? "").trim();
-    if (effort) body.reasoning_effort = effort;
+    // Precedence: explicit call opt > stage reasoningEffort > extraBody.reasoning_effort > global reasoningEffort.
+    const callEffort = String(opts.reasoningEffort ?? "").trim();
+    const stageEffort = String(stageOverride?.reasoningEffort ?? "").trim();
+    const globalEffort = String(this.config.reasoningEffort ?? "").trim();
+    if (callEffort) body.reasoning_effort = callEffort;
+    else if (stageEffort) body.reasoning_effort = stageEffort;
+    else if (body.reasoning_effort === undefined && globalEffort) body.reasoning_effort = globalEffort;
     const headers = { "content-type": "application/json", accept: "application/json" };
     if (this.config.apiKey) headers.authorization = `Bearer ${this.config.apiKey}`;
     let response, text;
@@ -205,7 +279,7 @@ export class LLMClient {
       ...(toolCalls.length ? { toolCalls } : {}),
       ...(finishReason ? { finishReason } : {}),
       usage: data.usage || null,
-      model: data.model || this.config.model,
+      model: data.model || model,
     };
   }
 

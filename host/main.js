@@ -92,7 +92,12 @@ const main = async () => {
   try {
     llm = new LLMClient({ ...config.llm, apiKey: config.secrets.llmApiKey },
       { logger: logger.child("llm"), allowPrivate: config.security.allowPrivateServiceEndpoints });
+    const llmRouting = [];
+    if (config.llm.fallbackModels?.length) llmRouting.push(`fallback=${config.llm.fallbackModels.join(",")}`);
+    const stageKeys = Object.keys(config.llm.stageModels || {});
+    if (stageKeys.length) llmRouting.push(`stages=${stageKeys.join(",")}`);
     logger.info(`llm: ${config.llm.enabled ? `${config.llm.model} @ ${config.llm.baseUrl}` : "disabled"}` +
+      (config.llm.enabled && llmRouting.length ? ` (${llmRouting.join("; ")})` : "") +
       (config.llm.enabled && !config.secrets.llmApiKey ? " (no API key in the configured environment variable)" : ""));
     logger.info(
       `personas: ${(config.story.personas || []).length} loaded (dirs=${(config.story.personaDirs || []).length})`,

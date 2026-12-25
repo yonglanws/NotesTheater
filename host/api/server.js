@@ -218,6 +218,8 @@ export class ApiServer {
       render: { concurrency: this.config.queue.concurrency, gpu: this.config.render.gpu },
       ffmpeg, browser,
       llm: { configured: this.config.llm.enabled && !!this.config.llm.model, model: this.config.llm.model,
+             fallbackModels: this.config.llm.fallbackModels || [],
+             stageModels: Object.keys(this.config.llm.stageModels || {}),
              key: !!this.config.secrets.llmApiKey,
              personas: (this.config.story?.personas || []).length,
              concurrency: this.llm?.concurrency ?? this.config.llm.concurrency ?? 1,
