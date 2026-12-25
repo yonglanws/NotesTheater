@@ -298,6 +298,15 @@ export const ensureCloudRuntimeBase = async ({
   return { dir: rootDir, downloaded, seedManifest: seedRel };
 };
 
+const normalizeTransitionTarget = (raw) => {
+  const v = String(raw || "").trim();
+  if (!v || v === "dissolve" || v === "fade") return "";
+  const tail = v.includes("/") ? v.split("/").pop() : v;
+  const rule = /^(?:adv_transition_)?(\d{4})$/i.exec(tail);
+  if (rule) return `adv_transition_${rule[1]}`;
+  return v;
+};
+
 const extractRequestedAssets = (script) => {
   const models = new Set();
   const stages = new Set();
@@ -333,10 +342,14 @@ const extractRequestedAssets = (script) => {
     if (b.postEffect) postEffects.add(String(b.postEffect).trim());
     if (b.effect) effects.add(String(b.effect).trim());
     if (b.still) stills.add(String(b.still).trim());
-    if (b.fadeRule) transitions.add(String(b.fadeRule).trim());
-    if (b.transition && b.transition !== "dissolve" && b.transition !== "fade") transitions.add(String(b.transition).trim());
-    if (b.in && b.in !== "dissolve") transitions.add(String(b.in).trim());
-    if (b.out && b.out !== "dissolve") transitions.add(String(b.out).trim());
+    const addTr = (val) => {
+      const norm = normalizeTransitionTarget(val);
+      if (norm) transitions.add(norm);
+    };
+    if (b.fadeRule) addTr(b.fadeRule);
+    if (b.transition) addTr(b.transition);
+    if (b.in) addTr(b.in);
+    if (b.out) addTr(b.out);
     if (Array.isArray(b.actions)) for (const a of b.actions) visitBeat(a);
     if (Array.isArray(b.parallel)) for (const a of b.parallel) visitBeat(a);
   };
@@ -795,18 +808,32 @@ export const materializeSiteStoryAssets = async ({
   const needFx = req.frames.size || req.postEffects.size || req.effects.size || req.stills.size || req.transitions.size;
   if (needFx) {
     const donorIds = new Set();
-    const collectDonors = (set, table) => {
+    const collectDonors = (set, table, prefix = "") => {
+      if (!table || typeof table !== "object") return;
       for (const rawKey of set) {
-        const hit = table?.[rawKey]
-          || Object.entries(table || {}).find(([k]) => k.toLowerCase() === rawKey.toLowerCase() || k.endsWith(`/${rawKey}`))?.[1];
+        const clean = String(rawKey || "").trim();
+        if (!clean) continue;
+        const tail = clean.includes("/") ? clean.split("/").pop() : clean;
+        const prefixed = prefix && !tail.toLowerCase().startsWith(prefix.toLowerCase()) ? `${prefix}${tail}` : "";
+        const lowClean = clean.toLowerCase();
+        const lowTail = tail.toLowerCase();
+        const lowPref = prefixed.toLowerCase();
+        const hit = table[clean]
+          ?? table[tail]
+          ?? (prefixed ? table[prefixed] : undefined)
+          ?? Object.entries(table).find(([k]) => {
+            const lk = k.toLowerCase();
+            return lk === lowClean || lk === lowTail || (lowPref && lk === lowPref)
+              || lk.endsWith(`/${lowClean}`) || lk.endsWith(`/${lowTail}`);
+          })?.[1];
         if (hit != null) donorIds.add(String(hit));
       }
     };
-    collectDonors(req.frames, cc.donors?.frames);
-    collectDonors(req.postEffects, cc.donors?.postEffects);
+    collectDonors(req.frames, cc.donors?.frames, "adv_frame_");
+    collectDonors(req.postEffects, cc.donors?.postEffects, "adv_effect_posteffect_");
     collectDonors(req.effects, cc.donors?.effects);
     collectDonors(req.stills, cc.donors?.stills);
-    collectDonors(req.transitions, cc.donors?.transitions);
+    collectDonors(req.transitions, cc.donors?.transitions, "adv_transition_");
     const fxRes = await withSiteIndexLock(site, () => ensureOfficialAssetBundles({
       site,
       baseUrl: cleanStorage,
@@ -830,4 +857,4 @@ export const materializeSiteStoryAssets = async ({
   return { ok: true, materialized: [...new Set(materialized)] };
 };
 
-export { decodeRemoteAsset };
+export { decodeRemoteAsset, extractRequestedAssets };

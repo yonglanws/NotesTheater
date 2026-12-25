@@ -319,6 +319,7 @@ test("readSiteCatalog & bundleSiteEpisodeAssets pool visual assets, shaders, tra
       { cmd: "Effect", TargetName: "eff_spark" },
       { cmd: "Still", TargetAssetName: "adv_still_01" },
       { cmd: "FadeOut", TargetAssetName: "adv_transition_0002" },
+      { cmd: "FadeIn", TargetAssetName: "adv_transition_9999/adv_transition_9999" },
     ],
     text: {}, sounds: {}, cuesheets: {},
   };
@@ -350,6 +351,8 @@ test("readSiteCatalog & bundleSiteEpisodeAssets pool visual assets, shaders, tra
   assert.equal(storyDoc.stills, "stills.json");
   const transPart = readGzJson(dir, { asset: outManifest.languages.ja.files["ui/ui.json"].parts[0][1] });
   assert.ok(transPart.adv_transition_0002 && transPart["adv_transition_0002/adv_transition_0002"]);
+  assert.equal(episode.commands.find((c) => c.cmd === "FadeIn").TargetAssetName, "",
+               "missing transition falls back to default transition instead of crashing render");
   const sceneEntry = outManifest.files["scene.json"];
   const stagesPart = Array.isArray(sceneEntry.parts)
     ? readGzJson(dir, { asset: sceneEntry.parts.find(([k]) => k === "stages")[1] })
@@ -387,7 +390,7 @@ test("ensureOfficialAssetBundles downloads and caches missing bundles cleanly an
       targets: {
         frames: ["adv_frame_glitch_1"],
         postEffects: ["monochrome"],
-        transitions: ["adv_transition_0002"],
+        transitions: ["0002"],
       },
     });
     assert.equal(res.ok, true, JSON.stringify(res));
@@ -411,7 +414,7 @@ test("ensureOfficialAssetBundles downloads and caches missing bundles cleanly an
       targets: {
         frames: ["adv_frame_glitch_1"],
         postEffects: ["monochrome"],
-        transitions: ["adv_transition_0002"],
+        transitions: ["0002"],
       },
     });
     assert.equal(second.ok, true);

@@ -231,6 +231,8 @@ export const addAliasKey = (map, rawKey, canonical) => {
     if (!map.has(shortPe)) map.set(shortPe, canonical);
     if (!map.has(shortPe.toLowerCase())) map.set(shortPe.toLowerCase(), canonical);
   }
+  const shortTr = /^adv_transition_(\d{4})$/i.exec(tail);
+  if (shortTr && !map.has(shortTr[1])) map.set(shortTr[1], canonical);
 };
 
 const hasEntryKey = (container, name) => {
@@ -1094,10 +1096,14 @@ export const bundleSiteEpisodeAssets = ({
       const nextTransitions = { ...(uiParts.transitions || {}) };
       const nextTextures = { ...(uiParts.textures || {}) };
       let dirty = false;
+      const missingTransitions = new Set();
       for (const req of usedTransitions) {
         const canonical = resolveAliasKey(catalog.pool.transitions, catalog.pool.transitionAliases, req);
         const item = canonical ? catalog.pool.transitions.get(canonical) : null;
-        if (!item?.transition) continue;
+        if (!item?.transition) {
+          if (!(req in nextTransitions)) missingTransitions.add(req);
+          continue;
+        }
         if (!(req in nextTransitions)) { nextTransitions[req] = item.transition; dirty = true; }
         if (canonical && canonical !== req && !(canonical in nextTransitions)) {
           nextTransitions[canonical] = item.transition;
@@ -1111,6 +1117,15 @@ export const bundleSiteEpisodeAssets = ({
       }
       if (dirty) {
         uiScope["ui/ui.json"] = writeSplitParts(site, uiEntry, { transitions: nextTransitions, textures: nextTextures });
+      }
+      if (missingTransitions.size) {
+        // Fall back to the UI's default transition rather than aborting render with
+        // `UIError: transition ... not in the data` when an optional rule failed to bundle.
+        for (const cmd of activeCmds) {
+          if ((cmd.cmd === "FadeIn" || cmd.cmd === "FadeOut") && missingTransitions.has(cmd.TargetAssetName)) {
+            cmd.TargetAssetName = "";
+          }
+        }
       }
     }
   }

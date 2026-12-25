@@ -15,7 +15,7 @@ import { runDoctor } from "../doctor.js";
 import { buildStoryMessages } from "../ai/prompt.js";
 import { buildCastMessages, buildStoryboardMessages } from "../ai/staged.js";
 import { loadCloudCatalog, synthesizeStagePrefab, webpDimensions } from "../story/cloudCatalogData.js";
-import { ensureCloudRuntimeBase, materializeSiteStoryAssets } from "../story/cloudSite.js";
+import { ensureCloudRuntimeBase, extractRequestedAssets, materializeSiteStoryAssets } from "../story/cloudSite.js";
 import { loadResourceGuide } from "../story/resourceGuide.js";
 import { SiteFormatCatalog } from "../story/siteFormat.js";
 import { assertOfficialRemoteUrl, buildSiteStory, readSiteCatalog } from "../tools/site-story.mjs";
@@ -897,4 +897,15 @@ test("partial focusPoints rows in baseSceneStages/cloud-pool and shared donor cu
   } finally {
     await new Promise((r) => srv.close(r));
   }
+});
+
+test("extractRequestedAssets normalizes bare and duplicated transition rule IDs", () => {
+  const req = extractRequestedAssets({
+    beats: [
+      { scene: "adv_bkg_stage_000152", fadeRule: "0005", transition: "dissolve" },
+      { fade: "out", fadeRule: "adv_transition_0004/adv_transition_0004" },
+      { transition: "fade", in: "0002", out: "dissolve" },
+    ],
+  });
+  assert.deepEqual([...req.transitions].sort(), ["adv_transition_0002", "adv_transition_0004", "adv_transition_0005"]);
 });
