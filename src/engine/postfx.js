@@ -151,6 +151,9 @@ export class URPPost {
     this.gl = gl; this.lib = lib;
     this.vao = vao || gl.createVertexArray();
     this.lut = null; this.curveTex = new WeakMap();      // curve textures by TextureCurve value
+    this._lutCacheKey = "";
+    this._curveIds = new WeakMap();
+    this._nextCurveId = 1;
     this.bloom = []; this.bloomBase = null;
     this.targets = new Map();               // DoF / motion blur targets by name
     this.volumeTextures = new Map();        // texture-valued volume parameters by exported file (loadVolumeTextures)
@@ -367,8 +370,39 @@ export class URPPost {
   }
 
   // ---------------------------------------------------------------------- LUT
+  _curveId(c) {
+    if (!c || typeof c !== "object") return 0;
+    let id = this._curveIds.get(c);
+    if (!id) {
+      id = this._nextCurveId++;
+      this._curveIds.set(c, id);
+    }
+    return id;
+  }
+
   buildLut(stack) {                         // ColorGradingLutPass.ExecutePass, LDR, size 16
     const wb = stack.WhiteBalance, F = Math.fround;
+    const ca = stack.ColorAdjustments, cm = stack.ChannelMixer, smh = stack.ShadowsMidtonesHighlights;
+    const st = stack.SplitToning, cc = stack.ColorCurves, lgg = stack.LiftGammaGain, cf = ca.colorFilter;
+    const key = [
+      wb.temperature, wb.tint,
+      cf.r, cf.g, cf.b, cf.a, ca.hueShift, ca.saturation, ca.contrast,
+      cm.redOutRedIn, cm.redOutGreenIn, cm.redOutBlueIn,
+      cm.greenOutRedIn, cm.greenOutGreenIn, cm.greenOutBlueIn,
+      cm.blueOutRedIn, cm.blueOutGreenIn, cm.blueOutBlueIn,
+      lgg.lift.x, lgg.lift.y, lgg.lift.z, lgg.lift.w,
+      lgg.gamma.x, lgg.gamma.y, lgg.gamma.z, lgg.gamma.w,
+      lgg.gain.x, lgg.gain.y, lgg.gain.z, lgg.gain.w,
+      smh.shadows.x, smh.shadows.y, smh.shadows.z, smh.shadows.w,
+      smh.midtones.x, smh.midtones.y, smh.midtones.z, smh.midtones.w,
+      smh.highlights.x, smh.highlights.y, smh.highlights.z, smh.highlights.w,
+      smh.shadowsStart, smh.shadowsEnd, smh.highlightsStart, smh.highlightsEnd,
+      st.shadows.r, st.shadows.g, st.shadows.b, st.balance,
+      st.highlights.r, st.highlights.g, st.highlights.b,
+      this._curveId(cc.master), this._curveId(cc.red), this._curveId(cc.green), this._curveId(cc.blue),
+      this._curveId(cc.hueVsHue), this._curveId(cc.hueVsSat), this._curveId(cc.lumVsSat), this._curveId(cc.satVsSat),
+    ].join("|");
+    if (this._lutCacheKey === key) return;
     const t1 = F(wb.temperature / 65), t2 = F(wb.tint / 65);
     const x = F(0.31271 - F(t1 * (t1 < 0 ? 0.1 : 0.05)));
     const y = F(F(F(F(2.87 * x) - F(F(3 * x) * x)) - 0.27509507) + F(t2 * 0.05));
@@ -376,9 +410,8 @@ export class URPPost {
     const L = F(F(F(0.7328 * X) + 0.4296) - F(0.1624 * Z));
     const M = F(F(F(-0.7036 * X) + 1.6975) + F(0.0061 * Z));
     const S = F(F(F(0.003 * X) + 0.0136) + F(0.9834 * Z));
-    const ca = stack.ColorAdjustments, cm = stack.ChannelMixer, smh = stack.ShadowsMidtonesHighlights;
-    const st = stack.SplitToning, cc = stack.ColorCurves, lin = URPPost.gammaToLinear, cf = ca.colorFilter;
-    const [lift, gamma, gain] = URPPost.prepareLiftGammaGain(stack.LiftGammaGain);
+    const lin = URPPost.gammaToLinear;
+    const [lift, gamma, gain] = URPPost.prepareLiftGammaGain(lgg);
     const [shadows, midtones, highlights] = URPPost.prepareShadowsMidtonesHighlights(smh);
     const ct = (c) => this._curveTexture(c);
     const sheet = {
@@ -400,6 +433,7 @@ export class URPPost {
     };
     const s = "Hidden/Universal Render Pipeline/LutBuilderLdr";
     this.blit(s, 0, [sheet], this.lut);
+    this._lutCacheKey = key;
   }
 
   // ------------------------------------------------------------ depth of field

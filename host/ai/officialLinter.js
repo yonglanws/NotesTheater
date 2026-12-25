@@ -638,6 +638,12 @@ export const syncBeatEmotionContinuity = (doc, { catalog = null, prompt = "" } =
   return { fixedCount: fixes.length, fixes };
 };
 
+const isZeroTimeActionBeat = (beat) =>
+  beat && typeof beat === "object" && "action" in beat && !(Number(beat.duration) > 0);
+
+const hasExtraActionDirective = (beat) =>
+  "lookAt" in beat || "angle" in beat || "move" in beat || "zoom" in beat || "brightness" in beat;
+
 export const repairActingHygieneInvariants = (doc, { catalog = null, prompt = "", personaMap = null } = {}) => {
   if (!doc || !Array.isArray(doc.beats)) return { fixedCount: 0, fixes: [] };
   const fixes = [];
@@ -648,9 +654,46 @@ export const repairActingHygieneInvariants = (doc, { catalog = null, prompt = ""
   }
 
   const modelMap = modelMapFromCatalog(doc, catalog);
+  const isNodMotion = (name) => /^nod\d*(?:$|_)/i.test(normalizeMotionStem(name || ""));
+
+  // Collapse cross-beat zero-duration `action` -> `say` collisions on the same character:
+  // drop 1-frame-overwritten expressions and immediate duplicate/double-nod motions.
+  for (let i = doc.beats.length - 2; i >= 0; i--) {
+    const cur = doc.beats[i];
+    const next = doc.beats[i + 1];
+    if (!isZeroTimeActionBeat(cur) || !next || typeof next !== "object" || !("say" in next)) continue;
+    if (cur.action !== next.say) continue;
+
+    let touched = false;
+    if (cur.expression && next.expression) {
+      delete cur.expression;
+      fixes.push(`beat ${i}: dropped 1-frame overwritten expression before say on ${next.say}`);
+      touched = true;
+    }
+    if (
+      cur.motion &&
+      next.motion &&
+      (normalizeMotionStem(cur.motion) === normalizeMotionStem(next.motion) ||
+        (isNodMotion(cur.motion) && isNodMotion(next.motion)))
+    ) {
+      delete cur.motion;
+      fixes.push(`beat ${i}: dropped colliding duplicate/nod motion before say on ${next.say}`);
+      touched = true;
+    }
+    if (touched && !cur.motion && !cur.expression && !hasExtraActionDirective(cur)) {
+      doc.beats.splice(i, 1);
+      fixes.push(`beat ${i}: removed empty colliding action beat`);
+    }
+  }
+
+  let prevSayBeat = null;
   for (let i = 0; i < doc.beats.length; i++) {
     const b = doc.beats[i];
     if (!b || typeof b !== "object") continue;
+
+    if ("scene" in b) {
+      prevSayBeat = null;
+    }
 
     if ("narrate" in b && typeof b.narrate === "string") {
       const cleaned = repairSpokenStageDirections(b.narrate);
@@ -658,6 +701,7 @@ export const repairActingHygieneInvariants = (doc, { catalog = null, prompt = ""
         b.narrate = cleaned;
         fixes.push(`beat ${i}: cleaned narration text`);
       }
+      prevSayBeat = null;
     }
 
     if ("say" in b) {
@@ -685,6 +729,18 @@ export const repairActingHygieneInvariants = (doc, { catalog = null, prompt = ""
         else delete b.motion;
         fixes.push(`beat ${i}: replaced long motion on short line (${cid})`);
       }
+      if (
+        prevSayBeat &&
+        prevSayBeat.say === cid &&
+        isNodMotion(prevSayBeat.motion) &&
+        isNodMotion(b.motion)
+      ) {
+        const alt = (model?.motions || []).find((m) => /^mtn_(?:idle|look)/i.test(m)) || "";
+        if (alt) b.motion = alt;
+        else delete b.motion;
+        fixes.push(`beat ${i}: avoided immediate back-to-back nod motion on ${cid}`);
+      }
+      prevSayBeat = b;
     }
 
     if ("action" in b && b.motion) {

@@ -149,6 +149,8 @@ const atomicWriteFile = (filePath, content) => {
 };
 
 // Incremental `chunkHash`-keyed SQ8 disk cache isolated by `<domain>-<modelSlug>-<dims>d/`.
+// Uses a contiguous Int8Array slab (`_baseData`) + Float32Array (`_scales`) for loaded rows to avoid
+// per-row TypedArray heap fragmentation and copying during dense scoring and cache load/save.
 export class Sq8VectorStore {
   constructor({ cacheDir, model = "qwen3-embedding-8b", dims = 0, domain = RAG_DOMAIN, logger = console } = {}) {
     this.cacheDir = String(cacheDir || "");
@@ -158,9 +160,30 @@ export class Sq8VectorStore {
     this.logger = logger;
     this._hashes = [];
     this._hashToRow = new Map();
-    this._scales = [];
-    this._rows = [];
+    this._scales = new Float32Array(0);
+    this._scalesCount = 0;
+    this._baseData = new Int8Array(0);
+    this._baseCount = 0;
+    this._extraRows = [];
     this._dirty = false;
+  }
+
+  _ensureScaleCapacity(needed) {
+    if (needed <= this._scales.length) return;
+    const nextCap = Math.max(64, needed, this._scales.length * 2);
+    const next = new Float32Array(nextCap);
+    if (this._scalesCount > 0) {
+      next.set(this._scales.subarray(0, this._scalesCount));
+    }
+    this._scales = next;
+  }
+
+  _rowView(idx) {
+    if (idx < this._baseCount) {
+      const start = idx * this.dims;
+      return this._baseData.subarray(start, start + this.dims);
+    }
+    return this._extraRows[idx - this._baseCount] || null;
   }
 
   get dir() {
@@ -207,29 +230,36 @@ export class Sq8VectorStore {
     if (this._hashes.length === 0) return 0;
     const validSet = validHashes instanceof Set ? validHashes : new Set(validHashes || []);
     let staleCount = 0;
+    let keepCount = 0;
     for (const h of this._hashes) {
-      if (!validSet.has(h)) staleCount += 1;
+      if (validSet.has(h)) keepCount += 1;
+      else staleCount += 1;
     }
     if (staleCount === 0) return 0;
 
     const nextHashes = [];
     const nextMap = new Map();
-    const nextScales = [];
-    const nextRows = [];
+    const nextScales = new Float32Array(keepCount);
+    const nextData = new Int8Array(keepCount * this.dims);
+    let outIdx = 0;
     for (let i = 0; i < this._hashes.length; i++) {
       const h = this._hashes[i];
       if (!validSet.has(h)) continue;
-      const row = this._rows[i];
+      const row = this._rowView(i);
       if (!row) continue;
-      nextMap.set(h, nextHashes.length);
+      nextMap.set(h, outIdx);
       nextHashes.push(h);
-      nextScales.push(this._scales[i]);
-      nextRows.push(row);
+      nextScales[outIdx] = this._scales[i];
+      nextData.set(row, outIdx * this.dims);
+      outIdx += 1;
     }
     this._hashes = nextHashes;
     this._hashToRow = nextMap;
-    this._scales = nextScales;
-    this._rows = nextRows;
+    this._scales = nextScales.subarray(0, outIdx);
+    this._scalesCount = outIdx;
+    this._baseData = nextData.subarray(0, outIdx * this.dims);
+    this._baseCount = outIdx;
+    this._extraRows = [];
     this._dirty = true;
     return staleCount;
   }
@@ -241,13 +271,21 @@ export class Sq8VectorStore {
   get(chunkHash) {
     const idx = this._hashToRow.get(chunkHash);
     if (idx === undefined) return null;
-    return { scale: this._scales[idx], q: this._rows[idx], dims: this.dims };
+    const q = this._rowView(idx);
+    if (!q) return null;
+    return { scale: this._scales[idx], q, dims: this.dims };
   }
 
   dot(chunkHash, queryF32) {
-    const row = this.get(chunkHash);
-    if (!row || row.dims !== queryF32.length) return null;
-    return dotSq8(queryF32, row.scale, row.q, 0, row.dims);
+    const idx = this._hashToRow.get(chunkHash);
+    if (idx === undefined || this.dims !== queryF32.length) return null;
+    const scale = this._scales[idx];
+    if (idx < this._baseCount) {
+      return dotSq8(queryF32, scale, this._baseData, idx * this.dims, this.dims);
+    }
+    const q = this._extraRows[idx - this._baseCount];
+    if (!q) return null;
+    return dotSq8(queryF32, scale, q, 0, this.dims);
   }
 
   putBatch(entries) {
@@ -259,10 +297,12 @@ export class Sq8VectorStore {
       if (entry.vector.length !== this.dims) continue;
       const { scale, q } = quantizeSq8(entry.vector);
       const rowIdx = this._hashes.length;
+      this._ensureScaleCapacity(rowIdx + 1);
       this._hashes.push(entry.chunkHash);
       this._hashToRow.set(entry.chunkHash, rowIdx);
-      this._scales.push(scale);
-      this._rows.push(q);
+      this._scales[rowIdx] = scale;
+      this._scalesCount = rowIdx + 1;
+      this._extraRows.push(q);
       this._dirty = true;
       added++;
     }
@@ -284,15 +324,50 @@ export class Sq8VectorStore {
       this.dims = decoded.dims;
       this._hashes = [];
       this._hashToRow = new Map();
-      this._scales = [];
-      this._rows = [];
+      this._extraRows = [];
+
+      let hasDupOrEmpty = false;
+      const seen = new Set();
       for (let i = 0; i < decoded.count; i++) {
         const hash = String(meta.hashes[i] || "");
-        if (!hash || this._hashToRow.has(hash)) continue;
-        this._hashToRow.set(hash, this._hashes.length);
-        this._hashes.push(hash);
-        this._scales.push(decoded.scales[i]);
-        this._rows.push(decoded.data.slice(i * decoded.dims, (i + 1) * decoded.dims));
+        if (!hash || seen.has(hash)) {
+          hasDupOrEmpty = true;
+          break;
+        }
+        seen.add(hash);
+      }
+
+      if (!hasDupOrEmpty) {
+        // Fast path: keep the decoded slab contiguous with zero per-row slices.
+        for (let i = 0; i < decoded.count; i++) {
+          const hash = String(meta.hashes[i]);
+          this._hashToRow.set(hash, i);
+          this._hashes.push(hash);
+        }
+        this._scales = decoded.scales;
+        this._scalesCount = decoded.count;
+        this._baseData = decoded.data;
+        this._baseCount = decoded.count;
+      } else {
+        const nextScales = new Float32Array(decoded.count);
+        const nextData = new Int8Array(decoded.count * decoded.dims);
+        let outIdx = 0;
+        for (let i = 0; i < decoded.count; i++) {
+          const hash = String(meta.hashes[i] || "");
+          if (!hash || this._hashToRow.has(hash)) continue;
+          this._hashToRow.set(hash, outIdx);
+          this._hashes.push(hash);
+          nextScales[outIdx] = decoded.scales[i];
+          nextData.set(
+            decoded.data.subarray(i * decoded.dims, (i + 1) * decoded.dims),
+            outIdx * decoded.dims,
+          );
+          outIdx += 1;
+        }
+        this._scales = nextScales.subarray(0, outIdx);
+        this._scalesCount = outIdx;
+        this._baseData = nextData.subarray(0, outIdx * decoded.dims);
+        this._baseCount = outIdx;
       }
       this._dirty = false;
       return true;
@@ -304,14 +379,23 @@ export class Sq8VectorStore {
 
   save() {
     if (!this._dirty || !this.dir || !this.dims) return false;
-    if (this._hashes.length === 0 && !fs.existsSync(this.dir)) return false;
     const count = this._hashes.length;
-    const flat = new Int8Array(count * this.dims);
-    for (let i = 0; i < count; i++) {
-      flat.set(this._rows[i], i * this.dims);
+    if (count === 0 && !fs.existsSync(this.dir)) return false;
+    const scales = this._scales.subarray(0, count);
+    let flat;
+    if (this._extraRows.length === 0) {
+      flat = this._baseData.subarray(0, count * this.dims);
+    } else {
+      flat = new Int8Array(count * this.dims);
+      if (this._baseCount > 0) {
+        flat.set(this._baseData.subarray(0, this._baseCount * this.dims), 0);
+      }
+      for (let i = 0; i < this._extraRows.length; i++) {
+        flat.set(this._extraRows[i], (this._baseCount + i) * this.dims);
+      }
     }
     const bin = encodeSq8Rows({
-      scales: Float32Array.from(this._scales),
+      scales,
       data: flat,
       count,
       dims: this.dims,
@@ -328,6 +412,11 @@ export class Sq8VectorStore {
     };
     atomicWriteFile(path.join(this.dir, "embed-cache.sq8.bin"), bin);
     atomicWriteFile(path.join(this.dir, "embed-cache.index.json"), JSON.stringify(meta));
+    this._baseData = flat;
+    this._baseCount = count;
+    this._scales = scales.slice();
+    this._scalesCount = count;
+    this._extraRows = [];
     this._dirty = false;
     return true;
   }

@@ -1,5 +1,6 @@
 import { closestFocusDataByZoomRatio, floatParam } from "../params.js";
 import { StoryCommandError } from "../interfaces.js";
+import { featureState } from "../features/state.js";
 
 // Camera commands: PanV2, Track, Pedestal, Zoom (AdvCameraCommandBase prologue) and Focus. They move the main camera
 // (Fwk UniversalCamera, field.js StoryCamera) and the field renderer's blur / curved-lens rates.
@@ -109,6 +110,10 @@ export const Focus = (c, p) => p.noWait(c, (async () => {
                  cam.zoom(fd._fieldZoomRatio, dur, ease), ctx.field.rotateCharacterStagesY(0, dur, ease),
                  fr.applyBlurRadiusByCameraDistance(cd, dur, ease),
                  fr.applyCurvedLensIntensityRateByCameraDistance(cd, dur, ease)];
+  const fieldRot = featureState(ctx).fieldRotation;
+  if (fieldRot) {
+    tasks.push(fieldRot.character.rotateY(0, dur, ease), fieldRot.background.rotateY(0, dur, ease));
+  }
   if (ctx.quality.backgroundBlur && fds._backgroundBlurEnabled) tasks.push(fr.setBackgroundBlur(dur, bgBlur, ease));
   if (ctx.quality.characterBlur && fds._characterBlurEnabled) {
     const has = s.positionToCharacter.has(pos);

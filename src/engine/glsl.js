@@ -216,7 +216,11 @@ export class UnityProgram {
       const bits = b.bits || (b.bits = new Uint32Array(b.data.buffer, b.data.byteOffset, b.data.length));
       if (!b.uploaded || !sameElements(bits, b.uploaded)) {                 // the data's bits, as uploaded last
         gl.bindBuffer(gl.UNIFORM_BUFFER, b.buffer);
-        gl.bufferData(gl.UNIFORM_BUFFER, b.data, gl.DYNAMIC_DRAW);
+        if (!b.uploaded || typeof gl.bufferSubData !== "function") {
+          gl.bufferData(gl.UNIFORM_BUFFER, b.data, gl.DYNAMIC_DRAW);
+        } else {
+          gl.bufferSubData(gl.UNIFORM_BUFFER, 0, b.data);
+        }
         (b.uploaded || (b.uploaded = new Uint32Array(bits.length))).set(bits);
       }
       if (!cont) gl.bindBufferBase(gl.UNIFORM_BUFFER, b.binding, b.buffer);

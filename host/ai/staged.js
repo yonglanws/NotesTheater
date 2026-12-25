@@ -422,45 +422,289 @@ export const normalizeCastPlan = (raw, { catalog, request, config }) => {
   const outline = Array.isArray(doc.outline)
     ? doc.outline.map((x) => s(x).slice(0, 200)).filter(Boolean).slice(0, 8) : [];
   const tone = s(doc.tone ?? doc.mood).slice(0, 24);
-  return {
-    title: (s(doc.title) || s(request.title) || s(config.story?.title) || "").slice(0, 64),
-    logline: s(doc.logline).slice(0, 300),
-    event: s(doc.event || doc.logline).slice(0, 300),
-    tone,
-    setting: {
-      stage: stageIds.has(s(setting.stage)) ? s(setting.stage) : "",
-      location: s(setting.location).slice(0, 40),
-      music: musicCues.has(s(setting.music)) ? s(setting.music) : "",
+  return applyDeterministicPlanLocks({
+    plan: {
+      title: (s(doc.title) || s(request.title) || s(config.story?.title) || "").slice(0, 64),
+      logline: s(doc.logline).slice(0, 300),
+      event: s(doc.event || doc.logline).slice(0, 300),
+      tone,
+      setting: {
+        stage: stageIds.has(s(setting.stage)) ? s(setting.stage) : "",
+        location: s(setting.location).slice(0, 40),
+        music: musicCues.has(s(setting.music)) ? s(setting.music) : "",
+      },
+      cast,
+      outline,
+      understanding: normalizeUnderstanding(doc.understanding),
+      pairwiseAddress: normalizePairwiseAddress(doc.pairwiseAddress, cast),
+      retrievalQueries: normalizeRetrievalQueries(doc.retrievalQueries),
     },
-    cast,
-    outline,
-    understanding: normalizeUnderstanding(doc.understanding),
-    pairwiseAddress: normalizePairwiseAddress(doc.pairwiseAddress, cast),
-    retrievalQueries: normalizeRetrievalQueries(doc.retrievalQueries),
-  };
+    catalog,
+    request,
+    config,
+  });
 };
 
-// The site's own cast order (base cast first), two people for a daily scene. Used when pass 1 fails.
+// Explicit absent-only mention prefix (e.g. "聊起爱音", "回想起灯") should not force that character onstage.
+const ABSENT_MENTION_PREFIX_RE = /(?:聊起|聊到|提起|提到|回想起|想起|说起|谈起|谈到|想到|梦见|关于|不像|参考|提及|提到过|听说了)\s*$/;
+const NO_BGM_REQUEST_RE = /(?:不要|别加|不用|关闭|关掉|去掉|移除)\s*(?:背景音乐|配乐|bgm)|无\s*bgm|静音纯人声|纯人声无配乐/i;
+
+const EXPLICIT_OUTFIT_RULES = [
+  [/演出服|打歌服|live服|舞台服|队服/i, (c) => /^live_/i.test(c)],
+  [/校服|制服|水手服|学园服/i, (c) => /^school_/i.test(c)],
+  [/练习服|排练服|运动服|体操服/i, (c) => /(?:lesson|practice|sport|jersey|training)/i.test(c)],
+  [/私服|便服|日常服/i, (c) => /^casual_/i.test(c)],
+];
+
+const preferredOutfitMatcher = (prompt = "") => {
+  for (const [re, matchFn] of EXPLICIT_OUTFIT_RULES) {
+    if (re.test(prompt)) return matchFn;
+  }
+  return null;
+};
+
+// Deterministically extract characters explicitly named in the user prompt using catalog names and persona aliases.
+// Excludes absent-only mentions ("聊起/回想起...") unless the character is also mentioned normally elsewhere,
+// honors explicit outfit keywords over default/location assumptions, and preserves prompt mention order.
+export const extractPromptMentionedModels = ({ prompt = "", catalog, config = {}, limit = MAX_CAST } = {}) => {
+  const rawPrompt = String(prompt || "").trim();
+  if (!rawPrompt || !Array.isArray(catalog?.models) || !catalog.models.length) return [];
+  const lowPrompt = rawPrompt.toLowerCase();
+  const personas = config?.story?.personas || [];
+  const outfitMatch = preferredOutfitMatcher(rawPrompt);
+
+  const outfitRank = (m) => {
+    if (m.isStillOrMask) return 9;
+    const c = String(m.costume || "");
+    if (outfitMatch && outfitMatch(c)) return -1;
+    if (c === "casual_spring_01") return 0;
+    if (/^school_(?:winter|summer)_hs/.test(c)) return 1;
+    if (c === "live_01") return 2;
+    return 4;
+  };
+
+  // Group eligible models by character identity and pick the best default/requested outfit.
+  const byChar = new Map();
+  for (const m of catalog.models) {
+    if (!m || m.actionsKnown === false) continue;
+    const key = m.key || m.character || m.name || m.id;
+    const cur = byChar.get(key);
+    if (!cur) byChar.set(key, [m]);
+    else cur.push(m);
+  }
+
+  const hits = [];
+  for (const [charKey, variants] of byChar.entries()) {
+    const sorted = [...variants].sort((a, b) => outfitRank(a) - outfitRank(b));
+    const rep = sorted[0];
+    const p = personaEntryFor(personas, rep);
+    const terms = new Set();
+    const addTerm = (t) => {
+      const clean = String(t || "").trim();
+      if (!clean || clean.length < 2) return;
+      terms.add(clean);
+    };
+    addTerm(rep.name);
+    addTerm(rep.character);
+    if (p) {
+      addTerm(p.name);
+      for (const alias of p.aliases || []) addTerm(alias);
+    }
+    const fullName = String(rep.name || "").replace(/\s+/g, "");
+    if (/^[\u4e00-\u9fff]{4}$/.test(fullName)) addTerm(fullName.slice(2));
+    if (rep.name && rep.name.includes(" ")) {
+      for (const part of rep.name.split(/\s+/)) addTerm(part);
+    }
+
+    let bestPos = Infinity;
+    let bestLen = 0;
+    const absentRanges = [];
+    const isInsideAbsent = (start, end) => absentRanges.some(([s0, e0]) => start >= s0 && end <= e0);
+    // Process longer terms first so an absent-only full-name match (e.g. "聊起千早爱音")
+    // masks its shorter given-name substring ("爱音") from falsely triggering onstage inclusion.
+    const sortedTerms = [...terms].sort((a, b) => b.length - a.length);
+    for (const term of sortedTerms) {
+      const lowTerm = term.toLowerCase();
+      if (/^[a-z0-9_]+$/.test(lowTerm)) {
+        const re = new RegExp(`\\b${lowTerm.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\b`, "gi");
+        let m;
+        while ((m = re.exec(rawPrompt)) !== null) {
+          const end = m.index + m[0].length;
+          if (isInsideAbsent(m.index, end)) continue;
+          const prefix = rawPrompt.slice(Math.max(0, m.index - 8), m.index);
+          if (ABSENT_MENTION_PREFIX_RE.test(prefix)) {
+            absentRanges.push([m.index, end]);
+            continue;
+          }
+          if (m.index < bestPos || (m.index === bestPos && term.length > bestLen)) {
+            bestPos = m.index;
+            bestLen = term.length;
+          }
+          break;
+        }
+      } else {
+        let fromIdx = 0;
+        while (fromIdx < lowPrompt.length) {
+          const pos = lowPrompt.indexOf(lowTerm, fromIdx);
+          if (pos < 0) break;
+          const end = pos + lowTerm.length;
+          fromIdx = end;
+          if (isInsideAbsent(pos, end)) continue;
+          const prefix = rawPrompt.slice(Math.max(0, pos - 8), pos);
+          if (ABSENT_MENTION_PREFIX_RE.test(prefix)) {
+            absentRanges.push([pos, end]);
+            continue;
+          }
+          if (pos < bestPos || (pos === bestPos && term.length > bestLen)) {
+            bestPos = pos;
+            bestLen = term.length;
+          }
+          break;
+        }
+      }
+    }
+    if (bestPos < Infinity) {
+      hits.push({ charKey, model: rep, pos: bestPos, len: bestLen });
+    }
+  }
+
+  hits.sort((a, b) => a.pos - b.pos || b.len - a.len);
+  const maxPick = Math.max(1, Math.min(MAX_CAST, Number(limit) || MAX_CAST));
+  return hits.slice(0, maxPick).map((h) => h.model);
+};
+
+// Shared deterministic cast/outfit/BGM finalizer used by both normalizeCastPlan and fallbackCastPlan.
+const applyDeterministicPlanLocks = ({ plan, catalog, request = {}, config = {} }) => {
+  if (!plan) return plan;
+  const rawPrompt = String(request?.prompt || "");
+  if (NO_BGM_REQUEST_RE.test(rawPrompt) && plan.setting) {
+    plan.setting.music = "";
+  }
+  const limit = Math.max(2, Math.min(MAX_CAST, Math.round(Number(config?.story?.maxOnStage ?? 3) || 3)));
+  const mentioned = extractPromptMentionedModels({ prompt: rawPrompt, catalog, config, limit });
+  if (!mentioned.length) return plan;
+
+  const outfitMatch = preferredOutfitMatcher(rawPrompt);
+  const byId = new Map((catalog?.models || []).map((m) => [m.id, m]));
+  const cast = Array.isArray(plan.cast) ? [...plan.cast] : [];
+  const usedIds = new Set(cast.map((c) => c.id));
+  const seenCharKeys = new Set(
+    cast.map((c) => {
+      const m = byId.get(c.model);
+      return m?.key || m?.character || m?.name || c.name || c.model;
+    }),
+  );
+
+  // If the prompt specifies an outfit keyword, upgrade existing cast members when their character ships that outfit.
+  if (outfitMatch && Array.isArray(catalog?.models)) {
+    for (const member of cast) {
+      const curModel = byId.get(member.model);
+      if (!curModel || outfitMatch(String(curModel.costume || ""))) continue;
+      const charKey = curModel.key || curModel.character || curModel.name;
+      const alt = catalog.models.find(
+        (m) =>
+          m &&
+          m.actionsKnown !== false &&
+          !m.isStillOrMask &&
+          (m.key || m.character || m.name) === charKey &&
+          outfitMatch(String(m.costume || "")),
+      );
+      if (alt) member.model = alt.id;
+    }
+  }
+
+  // Ensure explicitly mentioned (non-absent) characters are present up to `limit`,
+  // replacing unrequested extra cast members only if needed.
+  const mentionedKeys = new Set(mentioned.map((m) => m.key || m.character || m.name || m.id));
+  for (const m of mentioned) {
+    const charKey = m.key || m.character || m.name || m.id;
+    if (seenCharKeys.has(charKey)) continue;
+    const id = castIdFor(m, usedIds);
+    const entry = {
+      id,
+      model: m.id,
+      name: m.name || m.id,
+      group: m.band || personaEntryFor(config?.story?.personas, m)?.group || m.group || "",
+      role: "",
+    };
+    if (cast.length < limit) {
+      cast.push(entry);
+      usedIds.add(id);
+      seenCharKeys.add(charKey);
+    } else {
+      const replaceIdx = cast.findLastIndex((c) => {
+        const cm = byId.get(c.model);
+        const ck = cm?.key || cm?.character || cm?.name || c.name || c.model;
+        return !mentionedKeys.has(ck);
+      });
+      if (replaceIdx >= 0) {
+        usedIds.delete(cast[replaceIdx].id);
+        const replacedId = castIdFor(m, usedIds);
+        entry.id = replacedId;
+        cast[replaceIdx] = entry;
+        usedIds.add(replacedId);
+        seenCharKeys.add(charKey);
+      }
+    }
+  }
+  plan.cast = cast;
+  return plan;
+};
+
+// Prefer characters explicitly named in the user prompt when pass 1 fails; only fill remaining slots from catalog order.
 export const fallbackCastPlan = ({ catalog, request, config }) => {
+  const limit = Math.max(2, Math.min(MAX_CAST, Math.round(Number(config?.story?.maxOnStage ?? 3) || 3)));
+  const mentioned = extractPromptMentionedModels({
+    prompt: request?.prompt || "",
+    catalog,
+    config,
+    limit,
+  });
   const models = castableModels(catalog);
+  const picked = [];
+  const seenChars = new Set();
+  for (const m of mentioned) {
+    const charKey = m.key || m.character || m.name || m.id;
+    if (seenChars.has(charKey)) continue;
+    seenChars.add(charKey);
+    picked.push(m);
+  }
+  const targetCount = Math.min(limit, mentioned.length >= 2 ? mentioned.length : 2);
+  for (const m of models) {
+    if (picked.length >= targetCount) break;
+    const charKey = m.key || m.character || m.name || m.id;
+    if (seenChars.has(charKey)) continue;
+    seenChars.add(charKey);
+    picked.push(m);
+  }
   const used = new Set();
-  const cast = models.slice(0, 2).map((m) => {
+  const cast = picked.map((m) => {
     const id = castIdFor(m, used);
     used.add(id);
-    return { id, model: m.id, name: m.name || m.id,
-             group: m.band || personaEntryFor(config.story?.personas, m)?.group || m.group || "", role: "" };
+    return {
+      id,
+      model: m.id,
+      name: m.name || m.id,
+      group: m.band || personaEntryFor(config.story?.personas, m)?.group || m.group || "",
+      role: "",
+    };
   });
-  return {
-    title: (s(request.title) || s(config.story?.title) || "").slice(0, 64),
-    logline: "", event: s(request.prompt).slice(0, 300),
-    tone: "",
-    setting: { stage: "", location: "", music: "" },
-    cast,
-    outline: [],
-    understanding: null,
-    pairwiseAddress: [],
-    retrievalQueries: {},
-  };
+  return applyDeterministicPlanLocks({
+    plan: {
+      title: (s(request.title) || s(config.story?.title) || "").slice(0, 64),
+      logline: "", event: s(request.prompt).slice(0, 300),
+      tone: "",
+      setting: { stage: "", location: "", music: "" },
+      cast,
+      outline: [],
+      understanding: null,
+      pairwiseAddress: [],
+      retrievalQueries: {},
+    },
+    catalog,
+    request,
+    config,
+  });
 };
 
 // ---------------------------------------------------------------------------
@@ -1374,7 +1618,7 @@ ${planNotes ? `## 导演计划（参考）\n${planNotes}\n` : ""}
       "zoom": 1.06, "zoomDuration": 4,
       "actions": [{ "at": 0, "cast": "${plan.cast[0]?.id || "a"}", "expression": "表情名" }] },
     { "line": "l3", "motion": "动作名", "expression": "表情名", "focus": 5, "camera": "middle", "track": 0.5,
-      "focusDuration": 0, "trackDuration": 0, "pedestal": -0.2, "pedestalDuration": 1.5,
+      "pedestal": -0.2, "pedestalDuration": 1.5,
       "pan": 12, "panDuration": 2.5, "panFocusSlide": 0.5, "dof": 0.4, "dofDuration": 1.5, "dofLayers": 2,
       "look": -0.4, "lookY": 0.1, "lookDuration": 0.5, ${exampleSe ? `"se": ${JSON.stringify(exampleSe)}, "seDuration": 2, "seDelay": 0.2, ` : ""}"motionFadeIn": ${OFFICIAL_TARGETS.motionFadeInDefault}, "motionWait": false },
     { "pause": 0.3 }
@@ -1389,7 +1633,7 @@ ${planNotes ? `## 导演计划（参考）\n${planNotes}\n` : ""}
 - narrate 台词（[narrate]）没有说话者，不能写 motion、expression、lookAt、look、lookY、lookDuration、se、seDuration、seDelay、seStop、motionFadeIn、motionWait；只写 focus/camera/track/zoom/运镜字段、thought/ignoreLipSync/hideTalk/talkWindow 和 actions（actions 必须带 cast）。
 - 每个说话者开口前必须已经在台上；用 positions 让他进场。**两人同台用 left / right**（不要用 far-left / far-right，间隔太开）；${maxOnStage === 3 ? "三人同台用 far-left / center / far-right（camera near，focus 5，track 0），默认 near 1.2× 群像（可用 positions 的 dz: 0.6~1.5 做景深错位）；近景只拍单人特写（close/very-close，focus 指向一个人），不用 far（1.8× 会切掉两侧角色）或群像推近" : "同台最多 2 人，第 3 人必须等一人退场后再进场"}；不要用 center+right 或 center+left（会重叠）。
 - **镜头预算**：全场约 ${budget.focusChanges} 个 focus（含 scene/positions 上的；官方 Focus 约 ${fixed(OFFICIAL_TARGETS.focusPerTalkRow, 2)}/句），其中 close 近景约 ${budget.closeUps} 次（距离 4 约占 ${pct1(OFFICIAL_TARGETS.distance4TextLineShare)}% 的有文本行），双人戏 near 全景 0~1 次。close 停 1~2 句（偶尔 3 句），下一句用 middle（双人）/ near（三人）+ focus 5 回到二人/群像；不要连续两句 close，也不要停在同一个 close 上直到结尾；三人同台时 close 只拍单人特写。
-  大部分 line beat 不要写 focus/camera/track，只有真的换机位时才写；同一机位保持 3~4 句，连续两句都写 focus 通常就是切太碎。推近（near/middle/far → close）是硬切，换人拉回也会硬切或快速收镜（同人拉回约 0.5 秒），不需要写 focusDuration；与同拍 zoom/pan/pedestal 并用时不要写非 0 的 focusDuration（避免同轴 tween 冲突）；三人同台时只有单人特写可以推近，且 close/very-close 会自动对准头部高度（TargetName）。
+  大部分 line beat 不要写 focus/camera/track，只有真的换机位时才写；同一机位保持 3~4 句，连续两句都写 focus 通常就是切太碎。推近（约 0.35 秒）、拉回（约 0.55 秒）、同距离横移（0.4~0.5 秒）与单独 track（约 0.5 秒）都会自动平滑过渡，通常无需手写 focusDuration/trackDuration；只有刻意要瞬切时才显式写 0。三人同台时只有单人特写可以推近，且 close/very-close 会自动对准头部高度（TargetName）。
 - **换机位上限**：整场只有 ${Math.max(0, budget.focusChanges - 2)} 句 line beat 可以写 focus/camera/track（scene/positions 的 Focus 另计）；请把镜头字段集中到真正的剪辑句，其余 line beat 一个镜头字段都不要写；多写的会在合并时删除。
 - **慢推镜**：全场约 ${budget.zoomMin}~${budget.zoomMax} 次 zoom，写在情绪句/近景或结尾：推近 1.03~1.10，拉远 0.92~0.98，zoomDuration 3~5 秒、ease "OutSine"。一个机位最多 1 次；不写就静止，不要每个镜头都推。
 - **视线预算**：全场总视线（lookAt + 独立 look）约 ${gaze.total} 次；双人戏每 3~4 句最多 1 个 lookAt，三人以上只在被点名或明显反应时写。lookAt 优先写台上的**对方 cast id** 或 "stop"（双人 left/right 站位时禁止写 5 或 "center"，也不要自己看自己）；不要每句都看着对方。独立 look 最多 ${gaze.independentMax} 个（计入上面的总视线，不额外增加），如低头回避 "look": 0.4, "lookY": -0.6, "lookDuration": 0.4，结束后用 "look": "stop" 收回。

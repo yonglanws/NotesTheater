@@ -290,8 +290,8 @@ stage：先两人对话，`positions` 引入第三人，再让一人退场、最
 `focus` 是站在台上的 cast id、位置名（`far-left` / `left` / `center` / `right` / `far-right`），或 1~9 的构图点：
 1/3/5/7/9 是站位，2/4/6/8 是两人中间的构图点。设置 `focusTargetHead: true` 会将 `Focus` 的 `PositionType` 与目标角色 `TargetName` 一起输出，把垂直焦点锁在角色头部高度（适合身高差、蹲起及单人近景）。`track` 编译成官方 `Track` 行，表示镜头相对焦点的横向偏移（-4~4，`close` 自动限幅 ±0.25、`very-close` 以上强制 0）。
 
-镜头切换的时长按官方样本自动决定：**推近是硬切（无 `Duration`）**，**拉回中景/群像缓推 1.2 秒**，同距离横移
-0.5 秒（近景之间横移仍硬切）。`focusDuration`（0~20 秒，0 = 硬切）优先，其次是 camera beat 的
+镜头切换的时长会自动平滑过渡：**首镜（`scene`）直接就位（0 秒）**，**推近 0.35 秒**，**拉回中景/群像 0.55 秒**，同距离横移
+0.5 秒（近景之间横移 0.4 秒），单独 `track` 默认 0.5 秒；画外说话者自动切镜时先平滑移到位再出对话。`focusDuration`（0~20 秒，显式写 `0` 仍可硬切）优先，其次是 camera beat 的
 `cameraDuration`（0~20 秒，旧字段 `duration` 是它的别名），最后才是自动值；`trackDuration` 默认跟随该 beat 的
 Focus 时长；`ease`（`OutQuad` / `OutSine` / `Linear` / `OutQuint` / `InOutSine` / `InOutQuad`）可显式指定，长时长 `Zoom`/`PanV2` 默认使用平滑缓动，且 `PanV2` 等运镜 `IsNoWait: 1` 不阻塞台词。
 

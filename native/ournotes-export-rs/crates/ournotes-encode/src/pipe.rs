@@ -13,7 +13,21 @@ use serde::{Deserialize, Serialize};
 use crate::color;
 use crate::hardware::{Codec, EncoderSpec, resolve_encoder};
 
-const QUEUED_FRAMES: usize = 3;
+const QUEUED_FRAMES: usize = 8;
+
+enum PipeBuf {
+    Owned(Vec<u8>),
+    Shared { data: Arc<Vec<u8>>, offset: usize },
+}
+
+impl PipeBuf {
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Owned(v) => v.as_slice(),
+            Self::Shared { data, offset } => &data[*offset..],
+        }
+    }
+}
 
 pub fn partial_output_path(output: &Path) -> PathBuf {
     match output.extension() {
@@ -71,6 +85,7 @@ pub fn write_output_atomically<T>(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PipeFormat {
     Yuv420p,
+    Nv12,
     Rgba,
     Mjpeg,
 }
@@ -79,6 +94,7 @@ impl PipeFormat {
     pub fn from_name(name: &str) -> Option<Self> {
         match name.to_ascii_lowercase().as_str() {
             "yuv420p" | "rawvideo" | "i420" => Some(Self::Yuv420p),
+            "nv12" => Some(Self::Nv12),
             "rgba" => Some(Self::Rgba),
             "mjpeg" | "jpeg" => Some(Self::Mjpeg),
             _ => None,
@@ -119,14 +135,27 @@ pub struct PipeEncodeResult {
 
 fn write_frames_loop(
     mut pipe: impl Write,
-    rx: mpsc::Receiver<Vec<u8>>,
-    recycle_tx: mpsc::Sender<Vec<u8>>,
+    rx: mpsc::Receiver<PipeBuf>,
+    recycle_tx: mpsc::SyncSender<Vec<u8>>,
 ) -> io::Result<u64> {
     let mut written_chunks: u64 = 0;
     for buf in rx {
-        pipe.write_all(&buf)?;
+        pipe.write_all(buf.as_slice())?;
         written_chunks += 1;
-        let _ = recycle_tx.send(buf);
+        // Recycle Owned buffers and solely-owned Shared buffers into the bounded pool
+        // (`try_send` drops excess immediately when full, eliminating multi-MB mmap churn without leaking).
+        match buf {
+            PipeBuf::Owned(mut v) => {
+                v.clear();
+                let _ = recycle_tx.try_send(v);
+            }
+            PipeBuf::Shared { data, .. } => {
+                if let Ok(mut v) = Arc::try_unwrap(data) {
+                    v.clear();
+                    let _ = recycle_tx.try_send(v);
+                }
+            }
+        }
     }
     pipe.flush()?;
     Ok(written_chunks)
@@ -174,7 +203,7 @@ pub struct PipeSession {
     started: Instant,
     child: Arc<Mutex<Option<Child>>>,
     aborted: Arc<AtomicBool>,
-    tx: Option<mpsc::SyncSender<Vec<u8>>>,
+    tx: Option<mpsc::SyncSender<PipeBuf>>,
     recycle_rx: mpsc::Receiver<Vec<u8>>,
     spare: Vec<Vec<u8>>,
     writer: Option<JoinHandle<io::Result<u64>>>,
@@ -183,6 +212,7 @@ pub struct PipeSession {
     last_in_hash: Option<u64>,
     last_in_frame: Vec<u8>,
     last_out_frame: Vec<u8>,
+    last_out_shared: Option<PipeBuf>,
 }
 
 impl PipeSession {
@@ -201,8 +231,14 @@ impl PipeSession {
         );
 
         let convert_in_rust = opts.format == PipeFormat::Rgba && opts.rust_yuv_convert;
-        let ffmpeg_receives_yuv = opts.format == PipeFormat::Yuv420p || convert_in_rust;
-        let filters = spec.filter_chain(!ffmpeg_receives_yuv, None);
+        let ffmpeg_receives_yuv =
+            opts.format == PipeFormat::Yuv420p || opts.format == PipeFormat::Nv12 || convert_in_rust;
+        let input_pix_fmt = if opts.format == PipeFormat::Nv12 {
+            Some("nv12")
+        } else {
+            None
+        };
+        let filters = spec.filter_chain_for_input(input_pix_fmt, !ffmpeg_receives_yuv, None);
 
         if let Some(parent) = opts.output.parent()
             && !parent.as_os_str().is_empty()
@@ -224,6 +260,18 @@ impl PipeSession {
                     "rawvideo",
                     "-pix_fmt",
                     "yuv420p",
+                    "-s",
+                    &format!("{}x{}", opts.width, opts.height),
+                ])
+                .args(color::tag_args())
+                .args(["-r", &opts.fps.to_string(), "-i", "pipe:0"]);
+            }
+            PipeFormat::Nv12 => {
+                cmd.args([
+                    "-f",
+                    "rawvideo",
+                    "-pix_fmt",
+                    "nv12",
                     "-s",
                     &format!("{}x{}", opts.width, opts.height),
                 ])
@@ -287,8 +335,8 @@ impl PipeSession {
             .take()
             .ok_or_else(|| "ffmpeg child stdin unavailable".to_owned())?;
 
-        let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(QUEUED_FRAMES);
-        let (recycle_tx, recycle_rx) = mpsc::channel::<Vec<u8>>();
+        let (tx, rx) = mpsc::sync_channel::<PipeBuf>(QUEUED_FRAMES);
+        let (recycle_tx, recycle_rx) = mpsc::sync_channel::<Vec<u8>>(QUEUED_FRAMES + 2);
         let writer = std::thread::Builder::new()
             .name("ournotes-export-writer".into())
             .spawn(move || write_frames_loop(child_stdin, rx, recycle_tx))
@@ -308,13 +356,14 @@ impl PipeSession {
             aborted: Arc::new(AtomicBool::new(false)),
             tx: Some(tx),
             recycle_rx,
-            spare: Vec::with_capacity(QUEUED_FRAMES + 1),
+            spare: Vec::with_capacity(QUEUED_FRAMES + 2),
             writer: Some(writer),
             frames: 0,
             deduped_frames: 0,
             last_in_hash: None,
             last_in_frame: Vec::new(),
             last_out_frame: Vec::new(),
+            last_out_shared: None,
         })
     }
 
@@ -335,12 +384,33 @@ impl PipeSession {
 
     fn take_recycled_buf(&mut self) -> Vec<u8> {
         while let Ok(b) = self.recycle_rx.try_recv() {
-            self.spare.push(b);
+            if self.spare.len() < QUEUED_FRAMES + 2 {
+                self.spare.push(b);
+            }
         }
         self.spare.pop().unwrap_or_default()
     }
 
-    fn enqueue_out_buf(&mut self, buf: Vec<u8>) -> Result<(), String> {
+    pub fn take_frame_buf(&mut self, capacity: usize) -> Vec<u8> {
+        let mut buf = self.take_recycled_buf();
+        buf.clear();
+        if buf.capacity() < capacity {
+            buf.reserve(capacity - buf.capacity());
+        }
+        buf
+    }
+
+    fn return_shared_if_unique(&mut self, prev: Option<PipeBuf>) {
+        if let Some(PipeBuf::Shared { data, .. }) = prev
+            && let Ok(mut v) = Arc::try_unwrap(data)
+            && self.spare.len() < QUEUED_FRAMES + 2
+        {
+            v.clear();
+            self.spare.push(v);
+        }
+    }
+
+    fn enqueue_out_buf(&mut self, buf: PipeBuf) -> Result<(), String> {
         if self.aborted.load(Ordering::Acquire) {
             return Err("pipe session aborted".to_owned());
         }
@@ -359,6 +429,19 @@ impl PipeSession {
         if count == 0 {
             return Ok(());
         }
+        if let Some(PipeBuf::Shared { data, offset }) = self.last_out_shared.as_ref() {
+            let data = Arc::clone(data);
+            let offset = *offset;
+            for _ in 0..count {
+                self.enqueue_out_buf(PipeBuf::Shared {
+                    data: Arc::clone(&data),
+                    offset,
+                })?;
+                self.frames += 1;
+                self.deduped_frames += 1;
+            }
+            return Ok(());
+        }
         if self.last_out_frame.is_empty() {
             return Err("cannot repeat_last_frame before any frame was written".into());
         }
@@ -366,11 +449,65 @@ impl PipeSession {
             let mut buf = self.take_recycled_buf();
             buf.clear();
             buf.extend_from_slice(&self.last_out_frame);
-            self.enqueue_out_buf(buf)?;
+            self.enqueue_out_buf(PipeBuf::Owned(buf))?;
             self.frames += 1;
             self.deduped_frames += 1;
         }
         Ok(())
+    }
+
+    /// Zero-copy handoff for an owned frame buffer (e.g. incoming WebSocket binary packet with a header prefix).
+    pub fn write_chunk_owned(
+        &mut self,
+        data: Vec<u8>,
+        header_offset: usize,
+        frames_in_chunk: Option<u32>,
+        repeat_count: u32,
+        dedup_override: Option<bool>,
+    ) -> Result<(), String> {
+        if self.aborted.load(Ordering::Acquire) {
+            return Err("pipe session aborted".to_owned());
+        }
+        if header_offset >= data.len() {
+            return Ok(());
+        }
+        if matches!(self.format, PipeFormat::Yuv420p | PipeFormat::Nv12) {
+            let payload_len = data.len() - header_offset;
+            let frame_bytes = (self.width as usize * self.height as usize * 3) / 2;
+            if payload_len % frame_bytes != 0 {
+                return Err(format!(
+                    "Invalid {:?} chunk: {} bytes is not a multiple of {frame_bytes}",
+                    self.format, payload_len
+                ));
+            }
+            let n_frames = (payload_len / frame_bytes) as u64;
+            let repeat = repeat_count.max(1);
+            let shared = Arc::new(data);
+            let last_offset = shared.len() - frame_bytes;
+            self.last_out_frame.clear();
+            let prev = self.last_out_shared.replace(PipeBuf::Shared {
+                data: Arc::clone(&shared),
+                offset: last_offset,
+            });
+            self.return_shared_if_unique(prev);
+            for r in 0..repeat {
+                self.enqueue_out_buf(PipeBuf::Shared {
+                    data: Arc::clone(&shared),
+                    offset: header_offset,
+                })?;
+                self.frames += n_frames;
+                if r > 0 {
+                    self.deduped_frames += n_frames;
+                }
+            }
+            return Ok(());
+        }
+        self.write_chunk(
+            &data[header_offset..],
+            frames_in_chunk,
+            repeat_count,
+            dedup_override,
+        )
     }
 
     pub fn write_chunk(
@@ -390,17 +527,20 @@ impl PipeSession {
         let dedup = dedup_override.unwrap_or(self.dedup_default);
 
         match self.format {
-            PipeFormat::Yuv420p => {
+            PipeFormat::Yuv420p | PipeFormat::Nv12 => {
                 let frame_bytes = (self.width as usize * self.height as usize * 3) / 2;
                 if data.len() % frame_bytes != 0 {
                     return Err(format!(
-                        "Invalid yuv420p chunk: {} bytes is not a multiple of {frame_bytes}",
+                        "Invalid {:?} chunk: {} bytes is not a multiple of {frame_bytes}",
+                        self.format,
                         data.len()
                     ));
                 }
                 let n_frames = (data.len() / frame_bytes) as u64;
                 // Always retain ONLY the last single frame so a subsequent `repeat_last_frame`
                 // after a multi-frame rawvideo batch repeats only the final frame, not the whole batch.
+                let prev = self.last_out_shared.take();
+                self.return_shared_if_unique(prev);
                 let last_frame = &data[data.len() - frame_bytes..];
                 self.last_out_frame.clear();
                 self.last_out_frame.extend_from_slice(last_frame);
@@ -408,7 +548,7 @@ impl PipeSession {
                     let mut buf = self.take_recycled_buf();
                     buf.clear();
                     buf.extend_from_slice(data);
-                    self.enqueue_out_buf(buf)?;
+                    self.enqueue_out_buf(PipeBuf::Owned(buf))?;
                     self.frames += n_frames;
                     if r > 0 {
                         self.deduped_frames += n_frames;
@@ -441,7 +581,7 @@ impl PipeSession {
                                 let mut buf = self.take_recycled_buf();
                                 buf.clear();
                                 buf.extend_from_slice(&self.last_out_frame);
-                                self.enqueue_out_buf(buf)?;
+                                self.enqueue_out_buf(PipeBuf::Owned(buf))?;
                                 self.frames += 1;
                                 self.deduped_frames += 1;
                             }
@@ -455,6 +595,8 @@ impl PipeSession {
                             self.height,
                             &mut out_buf,
                         )?;
+                        let prev = self.last_out_shared.take();
+                        self.return_shared_if_unique(prev);
                         self.last_out_frame.clear();
                         self.last_out_frame.extend_from_slice(&out_buf);
                         if dedup {
@@ -462,19 +604,21 @@ impl PipeSession {
                             self.last_in_frame.clear();
                             self.last_in_frame.extend_from_slice(frame_slice);
                         }
-                        self.enqueue_out_buf(out_buf)?;
+                        self.enqueue_out_buf(PipeBuf::Owned(out_buf))?;
                         self.frames += 1;
                         if repeat > 1 {
                             self.repeat_last_frame(repeat - 1)?;
                         }
                     } else {
+                        let prev = self.last_out_shared.take();
+                        self.return_shared_if_unique(prev);
                         self.last_out_frame.clear();
                         self.last_out_frame.extend_from_slice(frame_slice);
                         for r in 0..repeat {
                             let mut buf = self.take_recycled_buf();
                             buf.clear();
                             buf.extend_from_slice(frame_slice);
-                            self.enqueue_out_buf(buf)?;
+                            self.enqueue_out_buf(PipeBuf::Owned(buf))?;
                             self.frames += 1;
                             if r > 0 {
                                 self.deduped_frames += 1;
@@ -487,6 +631,8 @@ impl PipeSession {
             PipeFormat::Mjpeg => {
                 let n = u64::from(frames_in_chunk.unwrap_or(1));
                 if n == 1 || repeat > 1 || dedup {
+                    let prev = self.last_out_shared.take();
+                    self.return_shared_if_unique(prev);
                     self.last_out_frame.clear();
                     self.last_out_frame.extend_from_slice(data);
                 }
@@ -494,7 +640,7 @@ impl PipeSession {
                     let mut buf = self.take_recycled_buf();
                     buf.clear();
                     buf.extend_from_slice(data);
-                    self.enqueue_out_buf(buf)?;
+                    self.enqueue_out_buf(PipeBuf::Owned(buf))?;
                     self.frames += n;
                     if r > 0 {
                         self.deduped_frames += n;
@@ -612,7 +758,7 @@ pub fn run_pipe_encode(opts: &PipeEncodeOptions) -> Result<PipeEncodeResult, Str
     let mut stdin = io::stdin().lock();
 
     let read_res: Result<(), String> = match opts.format {
-        PipeFormat::Yuv420p => {
+        PipeFormat::Yuv420p | PipeFormat::Nv12 => {
             let frame_bytes = (opts.width as usize * opts.height as usize * 3) / 2;
             let mut buf = vec![0u8; frame_bytes];
             loop {
@@ -623,7 +769,8 @@ pub fn run_pipe_encode(opts: &PipeEncodeOptions) -> Result<PipeEncodeResult, Str
                 }
                 if n != frame_bytes {
                     return Err(format!(
-                        "truncated rawvideo yuv420p frame: got {n} bytes, expected {frame_bytes}"
+                        "truncated rawvideo {:?} frame: got {n} bytes, expected {frame_bytes}",
+                        opts.format
                     ));
                 }
                 session.write_chunk(&buf, Some(1), 1, None)?;
@@ -956,17 +1103,24 @@ mod tests {
 
     #[test]
     fn writer_loop_preserves_order_and_recycles_buffers() {
-        let (tx, rx) = mpsc::sync_channel(2);
-        let (rtx, rrx) = mpsc::channel();
-        tx.send(vec![1u8, 2]).unwrap();
-        tx.send(vec![3u8, 4]).unwrap();
+        let (tx, rx) = mpsc::sync_channel(4);
+        let (rtx, rrx) = mpsc::sync_channel(4);
+        tx.send(PipeBuf::Owned(vec![1u8, 2])).unwrap();
+        tx.send(PipeBuf::Owned(vec![3u8, 4])).unwrap();
+        tx.send(PipeBuf::Shared {
+            data: Arc::new(vec![9u8, 5, 6]),
+            offset: 1,
+        })
+        .unwrap();
         drop(tx);
         let mut sink = Vec::new();
         let count = write_frames_loop(&mut sink, rx, rtx).unwrap();
-        assert_eq!(count, 2);
-        assert_eq!(sink, vec![1, 2, 3, 4]);
+        assert_eq!(count, 3);
+        assert_eq!(sink, vec![1, 2, 3, 4, 5, 6]);
         let recycled: Vec<Vec<u8>> = rrx.iter().collect();
-        assert_eq!(recycled, vec![vec![1, 2], vec![3, 4]]);
+        // Recycled buffers are cleared and bounded; solely-owned Shared buffer is also pooled.
+        assert_eq!(recycled.len(), 3);
+        assert!(recycled.iter().all(Vec::is_empty));
     }
 
     #[test]
@@ -1018,8 +1172,8 @@ mod tests {
         let width = 4u32;
         let height = 4u32;
         let frame_bytes = (width as usize * height as usize * 3) / 2; // 24 bytes
-        let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(8);
-        let (recycle_tx, recycle_rx) = mpsc::channel::<Vec<u8>>();
+        let (tx, rx) = mpsc::sync_channel::<PipeBuf>(8);
+        let (recycle_tx, recycle_rx) = mpsc::sync_channel::<Vec<u8>>(10);
         let written = Arc::new(Mutex::new(Vec::<u8>::new()));
         let written_bg = Arc::clone(&written);
         let writer = std::thread::spawn(move || {
@@ -1050,6 +1204,7 @@ mod tests {
             last_in_hash: None,
             last_in_frame: Vec::new(),
             last_out_frame: Vec::new(),
+            last_out_shared: None,
         };
 
         // Repeat before any frame must fail.
@@ -1085,8 +1240,8 @@ mod tests {
         let width = 4u32;
         let height = 4u32;
         let yuv_bytes = (width as usize * height as usize * 3) / 2;
-        let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(8);
-        let (recycle_tx, recycle_rx) = mpsc::channel::<Vec<u8>>();
+        let (tx, rx) = mpsc::sync_channel::<PipeBuf>(8);
+        let (recycle_tx, recycle_rx) = mpsc::sync_channel::<Vec<u8>>(10);
         let written = Arc::new(Mutex::new(Vec::<u8>::new()));
         let written_bg = Arc::clone(&written);
         let writer = std::thread::spawn(move || {
@@ -1117,6 +1272,7 @@ mod tests {
             last_in_hash: None,
             last_in_frame: Vec::new(),
             last_out_frame: Vec::new(),
+            last_out_shared: None,
         };
 
         let mut rgba = Vec::with_capacity(width as usize * height as usize * 4);
@@ -1136,5 +1292,62 @@ mod tests {
         for frame in bytes.chunks_exact(yuv_bytes) {
             assert_eq!(frame[0], 235);
         }
+    }
+
+    #[test]
+    fn nv12_write_chunk_owned_and_repeat_zero_copy() {
+        let width = 4u32;
+        let height = 4u32;
+        let frame_bytes = (width as usize * height as usize * 3) / 2;
+        let (tx, rx) = mpsc::sync_channel::<PipeBuf>(8);
+        let (recycle_tx, recycle_rx) = mpsc::sync_channel::<Vec<u8>>(10);
+        let written = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let written_bg = Arc::clone(&written);
+        let writer = std::thread::spawn(move || {
+            let mut local = Vec::new();
+            let res = write_frames_loop(&mut local, rx, recycle_tx);
+            *written_bg.lock().unwrap() = local;
+            res
+        });
+
+        let mut session = PipeSession {
+            output: PathBuf::from("nv12.mp4"),
+            partial: PathBuf::from("nv12.partial.mp4"),
+            format: PipeFormat::Nv12,
+            width,
+            height,
+            convert_in_rust: false,
+            dedup_default: true,
+            encoder_label: "test".into(),
+            started: Instant::now(),
+            child: Arc::new(Mutex::new(None)),
+            aborted: Arc::new(AtomicBool::new(false)),
+            tx: Some(tx),
+            recycle_rx,
+            spare: Vec::new(),
+            writer: Some(writer),
+            frames: 0,
+            deduped_frames: 0,
+            last_in_hash: None,
+            last_in_frame: Vec::new(),
+            last_out_frame: Vec::new(),
+            last_out_shared: None,
+        };
+
+        let mut pkt = vec![0xAAu8; 16];
+        pkt.extend(std::iter::repeat_n(0x33u8, frame_bytes));
+        pkt.extend(std::iter::repeat_n(0x44u8, frame_bytes));
+        session
+            .write_chunk_owned(pkt, 16, Some(2), 1, Some(true))
+            .unwrap();
+        session.repeat_last_frame(2).unwrap();
+        assert_eq!(session.frame_count(), 4);
+        assert_eq!(session.deduped_frame_count(), 2);
+
+        session.tx.take();
+        session.writer.take().unwrap().join().unwrap().unwrap();
+        let bytes = written.lock().unwrap();
+        let first_bytes: Vec<u8> = bytes.chunks_exact(frame_bytes).map(|c| c[0]).collect();
+        assert_eq!(first_bytes, vec![0x33, 0x44, 0x44, 0x44]);
     }
 }

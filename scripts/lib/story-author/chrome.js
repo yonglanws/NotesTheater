@@ -51,6 +51,18 @@ const waitFor = async (what, test, ms) => {
   }
 };
 
+const shouldDisableDevShmUsage = (extraArgs = []) => {
+  if (process.platform !== "linux") return false;
+  if (extraArgs.includes("--disable-dev-shm-usage")) return false;
+  try {
+    const stat = fs.statfsSync("/dev/shm");
+    const totalBytes = Number(stat.blocks) * Number(stat.bsize);
+    return !Number.isFinite(totalBytes) || totalBytes < 512 * 1024 * 1024;
+  } catch {
+    return true;
+  }
+};
+
 export class Browser {
   constructor() {
     // Resolves when the process exits or the DevTools socket closes. The renderer races it against the page's
@@ -73,6 +85,7 @@ export class Browser {
                   "--no-default-browser-check", "--disable-extensions", "--mute-audio", "--hide-scrollbars",
                   "--enable-logging=stderr", `--window-size=${width},${height}`,
                   ...(gpu ? [] : ["--enable-unsafe-swiftshader", "--use-angle=swiftshader"]),
+                  ...(shouldDisableDevShmUsage(extraArgs) ? ["--disable-dev-shm-usage"] : []),
                   ...extraArgs, "about:blank"];
     b.proc = spawn(executable, args, { stdio: ["ignore", "ignore", "pipe"] });
     let stderrTail = "";

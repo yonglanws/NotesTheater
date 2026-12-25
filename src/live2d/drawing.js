@@ -56,6 +56,8 @@ export class Live2DDrawing {
                  idx: gl.createBuffer() };
     this.vaos = new Map();                   // program -> the vertex array of its inputs (_vao)
     this.last = { prog: null, state: null, vao: null };   // what the drawing's last draw set (_drawSlot)
+    this.multiDraw = typeof gl.getExtension === "function" ? gl.getExtension("WEBGL_multi_draw") : null;
+    this._batch = null;
     gl.bindVertexArray(this._vao(null));     // the element buffer is vertex array state: filled on a vertex array of ours
     gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, this.buf.idx);
     gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, idx, gl.STATIC_DRAW);
@@ -100,8 +102,16 @@ export class Live2DDrawing {
       }
       s.color = c;
     }
-    if (pos) { gl.bindBuffer(gl.ARRAY_BUFFER, this.buf.pos); gl.bufferData(gl.ARRAY_BUFFER, P, gl.DYNAMIC_DRAW); }
-    if (color) { gl.bindBuffer(gl.ARRAY_BUFFER, this.buf.color); gl.bufferData(gl.ARRAY_BUFFER, C, gl.DYNAMIC_DRAW); }
+    if (pos) {
+      gl.bindBuffer(gl.ARRAY_BUFFER, this.buf.pos);
+      if (typeof gl.bufferSubData === "function") gl.bufferSubData(gl.ARRAY_BUFFER, 0, P);
+      else gl.bufferData(gl.ARRAY_BUFFER, P, gl.DYNAMIC_DRAW);
+    }
+    if (color) {
+      gl.bindBuffer(gl.ARRAY_BUFFER, this.buf.color);
+      if (typeof gl.bufferSubData === "function") gl.bufferSubData(gl.ARRAY_BUFFER, 0, C);
+      else gl.bufferData(gl.ARRAY_BUFFER, C, gl.DYNAMIC_DRAW);
+    }
   }
 
   // the vertex array of a program's inputs over the shared buffers: positions (z = 0, w = 1), UVs and vertex colours
@@ -144,10 +154,36 @@ export class Live2DDrawing {
     last.prog = prog; last.state = state; last.vao = vao;
   }
 
+  // Flushes any consecutive drawables queued for WEBGL_multi_draw when the state key matches.
+  _flushBatch() {
+    const b = this._batch;
+    if (!b || !b.counts.length) return;
+    this._batch = null;
+    const gl = this.gl;
+    if (b.counts.length === 1 || !this.multiDraw) {
+      for (let i = 0; i < b.counts.length; i++) {
+        gl.drawElements(gl.TRIANGLES, b.counts[i], this.indexType, b.offsets[i]);
+      }
+      return;
+    }
+    this.multiDraw.multiDrawElementsWEBGL(
+      gl.TRIANGLES,
+      new Int32Array(b.counts), 0,
+      this.indexType,
+      new Int32Array(b.offsets), 0,
+      b.counts.length,
+    );
+  }
+
   // Draws items in order; frameOf(item, prev) gives the frame of a draw, `prev` the item drawn just before.
   static drawItems(items, frameOf) {
     let prev = null;
-    for (const it of items) { it.draw(frameOf(it, prev)); prev = it; }
+    for (const it of items) {
+      if (prev && prev.drawing && prev.drawing !== it.drawing) prev.drawing._flushBatch?.();
+      it.draw(frameOf(it, prev));
+      prev = it;
+    }
+    if (prev && prev.drawing) prev.drawing._flushBatch?.();
   }
 
   // CubismMaskCommandBuffer: clear and redraw the mask texture when it is flagged. The mask meshes are the displayed
@@ -222,8 +258,63 @@ export class Live2DDrawing {
     const mat = r.material;
     const kw = extraKeywords.length ? mat.keywords.concat(extraKeywords) : mat.keywords;
     const prog = this.lib.program(LIT_SHADER, 0, kw);
+    const state = this.lib.state(LIT_SHADER, 0, mat.floats);
+    const cont = !!frame.prev && frame.prev.drawing === this;
+    const s = this.slots[r.index];
+    if (this.multiDraw) {
+      const mpb = this._mpb(r);
+      const tex = mpb._MainTex;
+      const mc = r.multiplyColor;
+      const sc = r.screenColor;
+      const mt = r.maskTile;
+      const mf = r.maskTransform;
+      const eq4 = (a, b) =>
+        a === b ||
+        (!!a && !!b && a[0] === b[0] && a[1] === b[1] && a[2] === b[2] && a[3] === b[3]);
+      const b = this._batch;
+      if (
+        cont &&
+        b &&
+        b.prog === prog &&
+        b.state === state &&
+        b.mat === mat &&
+        b.tex === tex &&
+        b.transform === r.transform &&
+        b.lightingEnabled === r.lightingEnabled &&
+        eq4(b.mc, mc) &&
+        eq4(b.sc, sc) &&
+        eq4(b.mt, mt) &&
+        eq4(b.mf, mf)
+      ) {
+        b.counts.push(s.count);
+        b.offsets.push(s.first * this.indexSize);
+        return;
+      }
+      this._flushBatch();
+      const gl = this.gl;
+      const vao = this._vao(prog, false);
+      const sheets = [mpb, mat.floats, mat.colors, frame.perObject(r.transform), frame.globals];
+      prog.apply(sheets, cont && this.last.prog === prog);
+      if (!(cont && this.last.state === state)) applyState(gl, state);
+      if (!(cont && this.last.vao === vao)) gl.bindVertexArray(vao);
+      this.last.prog = prog; this.last.state = state; this.last.vao = vao;
+      this._batch = {
+        prog,
+        state,
+        mat,
+        tex,
+        transform: r.transform,
+        lightingEnabled: r.lightingEnabled,
+        mc,
+        sc,
+        mt,
+        mf,
+        counts: [s.count],
+        offsets: [s.first * this.indexSize],
+      };
+      return;
+    }
     const sheets = [this._mpb(r), mat.floats, mat.colors, frame.perObject(r.transform), frame.globals];
-    this._drawSlot(prog, sheets, this.lib.state(LIT_SHADER, 0, mat.floats), r, false,
-                   !!frame.prev && frame.prev.drawing === this);
+    this._drawSlot(prog, sheets, state, r, false, cont);
   }
 }

@@ -51,10 +51,12 @@ const CAST_FADE = 0.2;                                         // seconds a char
 // the MyGO motions), so a new motion cross-fades from the pose on screen.
 const MOTION_FADE = -1;
 const FOCUS_MOVE = 0.5;                                        // seconds the camera takes to follow a positions beat
-// Official episodes hard-cut (0 s) when jumping across zoomed subjects or cutting to an off-screen speaker, and use
-// fast 0.35-0.5 s transitions when easing out from an already-framed speaker or panning laterally at wide/medium shots.
-const FOCUS_RETURN = 0.5;
-const FOCUS_PAN = 0.5;
+// Default smooth transition durations for automatic camera moves when the author does not explicitly pass 0 (hard cut).
+const FOCUS_PUSH = 0.35;                                       // push in (e.g. middle -> close)
+const FOCUS_RETURN = 0.55;                                     // pull back (e.g. close -> middle/near)
+const FOCUS_PAN = 0.5;                                         // same-distance lateral pan (wide/medium)
+const FOCUS_CLOSE_PAN = 0.4;                                   // same-distance lateral cut-pan (close/very-close/macro)
+const TRACK_DEFAULT = 0.5;                                     // fallback duration for standalone Track moves
 const FOCUS_WORLD_X = Object.freeze({ 1: -2.1, 2: -1.58, 3: -1.05, 4: -0.53, 5: 0, 6: 0.53, 7: 1.05, 8: 1.58, 9: 2.1 });
 const BGM_FADE = "1.5";
 const TITLE_ID = "custom_title";
@@ -1680,19 +1682,15 @@ export const compileScript = (script, site, language) => {
   const cameraRows = (b, staged, distance, { duration = 0, noWait = false, focusAlways = false, auto = false } = {}) => {
     let move = duration, hasFocusRow = false;
     lastCameraMoveDur = 0;
-    const hasSameBeatTweenOp = b.zoom !== undefined || b.pan !== undefined || b.pedestal !== undefined ||
-      (b.track !== undefined && b.trackDuration !== undefined);
     const speakerVisible = b.kind === "say" && b.speaker ? isInFrame(b.speaker, lastShot, staged) : true;
     const stagedAllVisible = b.kind === "positions"
       ? [...staged.keys()].every((id) => isInFrame(id, lastShot, staged)) : true;
     const autoDuration = (fields) => {
       if (!lastShot) return 0;
-      if (hasSameBeatTweenOp) return 0;
-      if (distance > lastShot.distance) return 0;
-      if (b.kind === "say" && !speakerVisible) return 0;
+      if (distance > lastShot.distance) return FOCUS_PUSH;
       if (distance < lastShot.distance) return FOCUS_RETURN;
       if ((fields.PositionType ?? 0) !== lastShot.pos || (fields.TargetName || "") !== lastShot.name)
-        return distance >= CAMERAS.close ? 0 : FOCUS_PAN;
+        return distance >= CAMERAS.close ? FOCUS_CLOSE_PAN : FOCUS_PAN;
       return 0;
     };
     let focusNoWait = noWait;
@@ -1701,14 +1699,12 @@ export const compileScript = (script, site, language) => {
       if (b.focusDuration !== undefined) move = b.focusDuration;
       else if (b.cameraDuration !== undefined) move = b.cameraDuration;
       else if (auto) move = autoDuration(fields);
-      else if (b.kind === "positions" && hasSameBeatTweenOp) move = 0;
 
       if (move > 0) {
         if (b.kind === "say" && !speakerVisible) focusNoWait = false;
         else if (b.kind === "camera" && auto && lastShot && distance < lastShot.distance) focusNoWait = false;
         else if (b.kind === "positions" && lastShot && (lastShot.distance >= CAMERAS.close || !stagedAllVisible)) {
-          if (hasSameBeatTweenOp) move = 0;
-          else focusNoWait = false;
+          focusNoWait = false;
         }
       }
       if (move) fields.Duration = move;
@@ -1725,9 +1721,11 @@ export const compileScript = (script, site, language) => {
       hasFocusRow = true;
     }
     if (b.track !== undefined) {
-      const trackMove = b.trackDuration ?? (
-        b.pan !== undefined && (!hasFocusRow || move === 0) ? 0
-          : (hasFocusRow ? move : b.cameraDuration ?? 0));
+      const explicitZeroFocus = b.focusDuration === 0 || (b.focusDuration === undefined && b.cameraDuration === 0);
+      const keepZeroTrack = b.kind === "scene" || !lastShot || explicitZeroFocus;
+      const trackMove = b.trackDuration !== undefined ? b.trackDuration
+        : hasFocusRow ? (move > 0 ? move : (keepZeroTrack ? 0 : TRACK_DEFAULT))
+        : (b.cameraDuration !== undefined ? b.cameraDuration : (keepZeroTrack ? 0 : TRACK_DEFAULT));
       const clamped = clampTrack(b.track, distance);
       const trackBlocking = !focusNoWait && trackMove > 0 && hasFocusRow;
       row("Track", {

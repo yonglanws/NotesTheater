@@ -149,7 +149,15 @@ impl Backend {
                 "0".into(),
             ]),
             Self::Qsv => {
-                args.extend(["-preset".into(), "faster".into()]);
+                // On Intel iGPUs (e.g. UHD 630), `faster` VME competes heavily with WebGL2 on the
+                // shared EUs. `veryfast` + `-async_depth 4` improves standalone NV12 throughput
+                // substantially with minimal EU contention.
+                args.extend([
+                    "-preset".into(),
+                    "veryfast".into(),
+                    "-async_depth".into(),
+                    "4".into(),
+                ]);
                 if low_power {
                     args.extend(["-low_power".into(), "1".into()]);
                 }
@@ -165,7 +173,12 @@ impl Backend {
                 "-qp_p".into(),
                 qp_s,
             ]),
-            Self::Vaapi => args.extend(["-rc_mode".into(), "CQP".into(), "-qp".into(), qp_s]),
+            Self::Vaapi => {
+                if low_power {
+                    args.extend(["-low_power".into(), "1".into()]);
+                }
+                args.extend(["-rc_mode".into(), "CQP".into(), "-qp".into(), qp_s]);
+            }
         }
         if let Some(g) = gop.filter(|&v| v > 0) {
             args.extend(["-g".into(), g.to_string()]);
@@ -237,6 +250,12 @@ impl EncoderSpec {
                 low_power: true,
                 ..
             } => format!("{}_qsv_lp", codec.name()),
+            Self::Hardware {
+                backend: Backend::Vaapi,
+                codec,
+                low_power: true,
+                ..
+            } => format!("{}_vaapi_lp", codec.name()),
             Self::Hardware { backend, codec, .. } => backend.encoder_name(*codec),
         }
     }
@@ -263,16 +282,32 @@ impl EncoderSpec {
     }
 
     pub fn filter_chain(&self, convert: bool, output_size: Option<(u32, u32)>) -> String {
+        self.filter_chain_for_input(None, convert, output_size)
+    }
+
+    pub fn filter_chain_for_input(
+        &self,
+        input_pix_fmt: Option<&str>,
+        convert: bool,
+        output_size: Option<(u32, u32)>,
+    ) -> String {
         let mut parts = Vec::new();
         if convert {
             parts.push(color::scale_filter(output_size));
         }
         parts.push(color::tag_filter());
-        if let Some(pf) = self.pix_fmt() {
+        let input_is_nv12 = input_pix_fmt == Some("nv12");
+        if let Some(pf) = self.pix_fmt()
+            && !(input_is_nv12 && pf == "nv12")
+        {
             parts.push(format!("format={pf}"));
         }
         if let Some(upload) = self.upload_filter() {
-            parts.push(upload.to_owned());
+            if input_is_nv12 && upload == "format=nv12,hwupload" {
+                parts.push("hwupload".to_owned());
+            } else {
+                parts.push(upload.to_owned());
+            }
         }
         parts.join(",")
     }
@@ -354,6 +389,19 @@ impl EncoderSpec {
                 gop: *gop,
                 low_power: false,
             },
+            Self::Hardware {
+                backend: Backend::Vaapi,
+                codec,
+                crf,
+                gop,
+                low_power: true,
+            } => Self::Hardware {
+                backend: Backend::Vaapi,
+                codec: *codec,
+                crf: *crf,
+                gop: *gop,
+                low_power: false,
+            },
             _ => self.fallback_software(),
         }
     }
@@ -387,7 +435,7 @@ impl EncoderSpec {
 pub fn available_hardware_detailed(ffmpeg: &Path, codec: Codec) -> Vec<ProbedEncoder> {
     let mut out = Vec::new();
     for &b in Backend::candidates() {
-        if b == Backend::Qsv {
+        if b == Backend::Qsv || b == Backend::Vaapi {
             if b.works_with_low_power(ffmpeg, codec, true) {
                 out.push(ProbedEncoder {
                     backend: b.name(),
@@ -422,7 +470,7 @@ pub fn available_hardware(ffmpeg: &Path, codec: Codec) -> Vec<Backend> {
         .iter()
         .copied()
         .filter(|b| {
-            if *b == Backend::Qsv {
+            if *b == Backend::Qsv || *b == Backend::Vaapi {
                 b.works_with_low_power(ffmpeg, codec, true)
                     || b.works_with_low_power(ffmpeg, codec, false)
             } else {
@@ -472,7 +520,7 @@ pub fn resolve_encoder(
         };
     }
     if let Some(backend) = Backend::from_name(&lower) {
-        let lp = backend == Backend::Qsv
+        let lp = (backend == Backend::Qsv || backend == Backend::Vaapi)
             && prefer_low_power
             && backend.works_with_low_power(ffmpeg, codec, true);
         return EncoderSpec::Hardware {
@@ -484,7 +532,7 @@ pub fn resolve_encoder(
         };
     }
     for &backend in Backend::candidates() {
-        if backend == Backend::Qsv && prefer_low_power {
+        if (backend == Backend::Qsv || backend == Backend::Vaapi) && prefer_low_power {
             if backend.works_with_low_power(ffmpeg, codec, true) {
                 return EncoderSpec::Hardware {
                     backend,
@@ -557,8 +605,31 @@ mod tests {
         };
         let qsv_args = qsv_lp.output_args(&qsv_lp.filter_chain(false, None));
         assert!(qsv_args.windows(2).any(|w| w == ["-c:v", "hevc_qsv"]));
+        assert!(qsv_args.windows(2).any(|w| w == ["-preset", "veryfast"]));
+        assert!(qsv_args.windows(2).any(|w| w == ["-async_depth", "4"]));
         assert!(qsv_args.windows(2).any(|w| w == ["-low_power", "1"]));
         assert!(qsv_args.windows(2).any(|w| w == ["-tag:v", "hvc1"]));
         assert!(qsv_args.windows(2).any(|w| w == ["-pix_fmt", "nv12"]));
+
+        // NV12 input skips redundant format=nv12 for QSV and VAAPI.
+        let qsv_nv12 = qsv_lp.filter_chain_for_input(Some("nv12"), false, None);
+        assert!(!qsv_nv12.contains("format=nv12"));
+        let vaapi_lp = EncoderSpec::Hardware {
+            backend: Backend::Vaapi,
+            codec: Codec::H264,
+            crf: 22,
+            gop: Some(120),
+            low_power: true,
+        };
+        assert_eq!(vaapi_lp.label(), "h264_vaapi_lp");
+        let vaapi_args = vaapi_lp.output_args(&vaapi_lp.filter_chain_for_input(Some("nv12"), false, None));
+        assert!(vaapi_args.windows(2).any(|w| w == ["-low_power", "1"]));
+        assert!(vaapi_args.windows(2).any(|w| w == ["-rc_mode", "CQP"]));
+        assert!(vaapi_lp.filter_chain_for_input(Some("nv12"), false, None).ends_with(",hwupload"));
+        assert!(!vaapi_lp.filter_chain_for_input(Some("nv12"), false, None).contains("format=nv12"));
+        match vaapi_lp.fallback_spec() {
+            EncoderSpec::Hardware { backend: Backend::Vaapi, low_power: false, .. } => {}
+            other => panic!("expected vaapi non-lp fallback, got {other:?}"),
+        }
     }
 }

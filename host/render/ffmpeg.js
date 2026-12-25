@@ -105,16 +105,16 @@ export const decodePcm = (input, { sampleRate = 48000, signal = null } = {}) => 
 const ENCODERS = {
   nvidia: { codec: "h264_nvenc", args: ["-preset", "p5", "-rc", "vbr", "-cq", "20", "-b:v", "0"] },
   amd: { codec: "h264_amf", args: ["-quality", "balanced", "-rc", "cqp", "-qp_i", "20", "-qp_p", "22"] },
-  intel: { codec: "h264_qsv", args: ["-preset", "medium", "-global_quality", "20"] },
-  intelLowPower: { codec: "h264_qsv", args: ["-preset", "faster", "-low_power", "1", "-global_quality", "20"] },
+  intel: { codec: "h264_qsv", args: ["-preset", "veryfast", "-async_depth", "4", "-global_quality", "20"] },
+  intelLowPower: { codec: "h264_qsv", args: ["-preset", "veryfast", "-async_depth", "4", "-low_power", "1", "-global_quality", "20"] },
   libx264: { codec: "libx264", args: ["-preset", "veryfast", "-crf", "20", "-x264-params", "aq-mode=3:deblock=2,2:rc-lookahead=20"] },
 };
 
 const HEVC_ENCODERS = {
   nvidia: { codec: "hevc_nvenc", args: ["-preset", "p5", "-rc", "vbr", "-cq", "20", "-b:v", "0", "-tag:v", "hvc1"] },
   amd: { codec: "hevc_amf", args: ["-quality", "balanced", "-rc", "cqp", "-qp_i", "20", "-qp_p", "22", "-tag:v", "hvc1"] },
-  intel: { codec: "hevc_qsv", args: ["-preset", "medium", "-global_quality", "20", "-tag:v", "hvc1"] },
-  intelLowPower: { codec: "hevc_qsv", args: ["-preset", "faster", "-low_power", "1", "-global_quality", "20", "-tag:v", "hvc1"] },
+  intel: { codec: "hevc_qsv", args: ["-preset", "veryfast", "-async_depth", "4", "-global_quality", "20", "-tag:v", "hvc1"] },
+  intelLowPower: { codec: "hevc_qsv", args: ["-preset", "veryfast", "-async_depth", "4", "-low_power", "1", "-global_quality", "20", "-tag:v", "hvc1"] },
   libx265: { codec: "libx265", args: ["-preset", "veryfast", "-crf", "20", "-tag:v", "hvc1"] },
 };
 

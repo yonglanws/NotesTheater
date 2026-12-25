@@ -18,9 +18,10 @@ void main() {
 `;
 
 // Packs planar I420 (Y plane: width*height, U plane: width/2*height/2, V plane: width/2*height/2)
+// or semi-planar NV12 (Y plane: width*height, interleaved UV plane: width*height/2)
 // into a packed RGBA8 texture of dimensions (width / 4) x (height * 3 / 2).
-// Each texel writes 4 consecutive bytes of the planar I420 output buffer using BT.709 limited range.
-const PACKED_FRAG = `#version 300 es
+// Uses GL_LINEAR hardware 2x2 box averaging at block centers to cut chroma texture fetches by 75%.
+const PACKED_COMMON = `#version 300 es
 precision highp float;
 precision highp int;
 
@@ -29,9 +30,14 @@ uniform int uWidth;
 uniform int uHeight;
 uniform float uInvW;
 uniform float uInvH;
+uniform int uFlipY;
 
 in vec2 vUv;
 out vec4 outColor;
+
+float mapV(float v) {
+  return uFlipY != 0 ? (1.0 - v) : v;
+}
 
 float rgbToY709(vec3 rgb) {
   float y = 16.0 + 219.0 * (0.2126 * rgb.r + 0.7152 * rgb.g + 0.0722 * rgb.b);
@@ -49,21 +55,58 @@ float rgbToV709(vec3 rgb) {
 }
 
 vec3 sampleSource(int x, int y) {
-  // With UNPACK_FLIP_Y_WEBGL = false, texSubImage2D(canvas) stores top canvas row at v = 0,
-  // and FBO gl_FragCoord.y = 0 maps to I420 row py = 0 when read back via gl.readPixels.
-  float u = (float(x) + 0.5) * uInvW;
-  float v = (float(y) + 0.5) * uInvH;
-  return texture(uSource, vec2(u, v)).rgb;
+  // Separate context (uFlipY=0): top canvas row is at v=0.
+  // Shared context copyTexSubImage2D (uFlipY=1): bottom canvas row is at v=0.
+  return texture(uSource, vec2((float(x) + 0.5) * uInvW, mapV((float(y) + 0.5) * uInvH))).rgb;
 }
 
 vec3 sampleChroma2x2(int bx, int by) {
-  vec3 c00 = sampleSource(bx, by);
-  vec3 c10 = sampleSource(bx + 1, by);
-  vec3 c01 = sampleSource(bx, by + 1);
-  vec3 c11 = sampleSource(bx + 1, by + 1);
-  return 0.25 * (c00 + c10 + c01 + c11);
+  // srcTex uses GL_LINEAR, so sampling at the exact center of a 2x2 block computes the 4-tap box average in hardware.
+  return texture(uSource, vec2((float(bx) + 1.0) * uInvW, mapV((float(by) + 1.0) * uInvH))).rgb;
 }
+`;
 
+// Branchless packed planar I420 shader for height % 4 === 0 (e.g. 1300x600).
+const PACKED_FRAG_I420_ALIGNED = `${PACKED_COMMON}
+void main() {
+  ivec2 fc = ivec2(gl_FragCoord.xy);
+  int ix = fc.x;
+  int iy = fc.y;
+  int bIdx0 = ix * 4;
+
+  if (iy < uHeight) {
+    float v = mapV((float(iy) + 0.5) * uInvH);
+    outColor = vec4(
+      rgbToY709(texture(uSource, vec2((float(bIdx0) + 0.5) * uInvW, v)).rgb),
+      rgbToY709(texture(uSource, vec2((float(bIdx0 + 1) + 0.5) * uInvW, v)).rgb),
+      rgbToY709(texture(uSource, vec2((float(bIdx0 + 2) + 0.5) * uInvW, v)).rgb),
+      rgbToY709(texture(uSource, vec2((float(bIdx0 + 3) + 0.5) * uInvW, v)).rgb)
+    );
+    return;
+  }
+
+  int quarterH = uHeight >> 2;
+  int halfW = uWidth >> 1;
+  int chromaRow = iy - uHeight;
+  bool isV = chromaRow >= quarterH;
+  int planeRow = isV ? (chromaRow - quarterH) : chromaRow;
+  int flatByte = planeRow * uWidth + bIdx0;
+  int cy = flatByte / halfW;
+  int cx0 = flatByte - cy * halfW;
+  vec3 c0 = sampleChroma2x2(cx0 * 2, cy * 2);
+  vec3 c1 = sampleChroma2x2((cx0 + 1) * 2, cy * 2);
+  vec3 c2 = sampleChroma2x2((cx0 + 2) * 2, cy * 2);
+  vec3 c3 = sampleChroma2x2((cx0 + 3) * 2, cy * 2);
+  if (isV) {
+    outColor = vec4(rgbToV709(c0), rgbToV709(c1), rgbToV709(c2), rgbToV709(c3));
+  } else {
+    outColor = vec4(rgbToU709(c0), rgbToU709(c1), rgbToU709(c2), rgbToU709(c3));
+  }
+}
+`;
+
+// General packed planar I420 shader for height % 4 === 2 (e.g. 1920x886).
+const PACKED_FRAG = `${PACKED_COMMON}
 float evalPlaneByte(int byteOffset, int ySize, int uvSize, int halfW) {
   if (byteOffset < ySize) {
     int py = byteOffset / uWidth;
@@ -96,6 +139,34 @@ void main() {
   float b2 = evalPlaneByte(base + 2, ySize, uvSize, halfW);
   float b3 = evalPlaneByte(base + 3, ySize, uvSize, halfW);
   outColor = vec4(b0, b1, b2, b3);
+}
+`;
+
+// Branchless packed semi-planar NV12 shader (Y plane + interleaved UV plane).
+// Works for all width % 4 === 0 && height % 2 === 0 (including 1300x600 and 1920x886).
+const PACKED_FRAG_NV12 = `${PACKED_COMMON}
+void main() {
+  ivec2 fc = ivec2(gl_FragCoord.xy);
+  int ix = fc.x;
+  int iy = fc.y;
+  int bIdx0 = ix * 4;
+
+  if (iy < uHeight) {
+    float v = mapV((float(iy) + 0.5) * uInvH);
+    outColor = vec4(
+      rgbToY709(texture(uSource, vec2((float(bIdx0) + 0.5) * uInvW, v)).rgb),
+      rgbToY709(texture(uSource, vec2((float(bIdx0 + 1) + 0.5) * uInvW, v)).rgb),
+      rgbToY709(texture(uSource, vec2((float(bIdx0 + 2) + 0.5) * uInvW, v)).rgb),
+      rgbToY709(texture(uSource, vec2((float(bIdx0 + 3) + 0.5) * uInvW, v)).rgb)
+    );
+    return;
+  }
+
+  int cy = iy - uHeight;
+  int cx0 = ix * 2;
+  vec3 c0 = sampleChroma2x2(cx0 * 2, cy * 2);
+  vec3 c1 = sampleChroma2x2((cx0 + 1) * 2, cy * 2);
+  outColor = vec4(rgbToU709(c0), rgbToV709(c0), rgbToU709(c1), rgbToV709(c1));
 }
 `;
 
@@ -237,23 +308,58 @@ export class GpuYuv420Converter {
     }
   }
 
-  constructor(gl, canvas, width, height, { pboCount = 3 } = {}) {
+  /**
+   * Creates a same-context GPU converter sharing the renderer's WebGL2 context.
+   * Uses `copyTexSubImage2D` directly on the same GPU context instead of cross-context `texSubImage2D(canvas)`,
+   * eliminating the second WebGL2 context allocation and compositor sync stalls.
+   * @param {WebGL2RenderingContext} gl
+   * @param {number} width
+   * @param {number} height
+   * @param {{ pboCount?: number, pixelFormat?: string }} [opts]
+   */
+  static tryCreateShared(gl, width, height, opts = {}) {
+    if (!gl || !GpuYuv420Converter.isSupportedDimensions(width, height)) return null;
+    if (typeof gl.copyTexSubImage2D !== "function" || typeof gl.fenceSync !== "function") return null;
+    try {
+      return new GpuYuv420Converter(gl, gl.canvas || null, width, height, { ...opts, sharedContext: true });
+    } catch {
+      return null;
+    }
+  }
+
+  constructor(gl, canvas, width, height, { pboCount = 3, pixelFormat = "yuv420p", sharedContext = false } = {}) {
     this.gl = gl;
     this.canvas = canvas;
     this.width = width;
     this.height = height;
+    this.isSharedContext = Boolean(sharedContext);
+    this.pixelFormat = String(pixelFormat || "yuv420p").toLowerCase() === "nv12" ? "nv12" : "yuv420p";
     this.packW = width / 4;
     this.packH = (height * 3) / 2;
     this.i420Size = this.packW * this.packH * 4;
     this.pboCount = Math.max(2, Math.min(4, pboCount | 0));
     this.disposed = false;
 
-    this.program = createProgram(gl, PACKED_VERT, PACKED_FRAG);
+    const prevFbo = this.isSharedContext ? gl.getParameter(gl.FRAMEBUFFER_BINDING) : null;
+    const prevActiveTex = this.isSharedContext ? gl.getParameter(gl.ACTIVE_TEXTURE) : null;
+    const prevTex2d = this.isSharedContext ? gl.getParameter(gl.TEXTURE_BINDING_2D) : null;
+    const prevVao = this.isSharedContext ? gl.getParameter(gl.VERTEX_ARRAY_BINDING) : null;
+    const prevArrayBuf = this.isSharedContext ? gl.getParameter(gl.ARRAY_BUFFER_BINDING) : null;
+    const prevPackBuf = this.isSharedContext ? gl.getParameter(gl.PIXEL_PACK_BUFFER_BINDING) : null;
+
+    const fragSrc =
+      this.pixelFormat === "nv12"
+        ? PACKED_FRAG_NV12
+        : height % 4 === 0
+          ? PACKED_FRAG_I420_ALIGNED
+          : PACKED_FRAG;
+    this.program = createProgram(gl, PACKED_VERT, fragSrc);
     this.uSource = gl.getUniformLocation(this.program, "uSource");
     this.uWidth = gl.getUniformLocation(this.program, "uWidth");
     this.uHeight = gl.getUniformLocation(this.program, "uHeight");
     this.uInvW = gl.getUniformLocation(this.program, "uInvW");
     this.uInvH = gl.getUniformLocation(this.program, "uInvH");
+    this.uFlipY = gl.getUniformLocation(this.program, "uFlipY");
 
     this.vao = gl.createVertexArray();
     this.vbo = gl.createBuffer();
@@ -270,8 +376,10 @@ export class GpuYuv420Converter {
 
     this.srcTex = gl.createTexture();
     gl.bindTexture(gl.TEXTURE_2D, this.srcTex);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+    // GL_LINEAR lets sampleChroma2x2 compute 2x2 box average in a single hardware fetch.
+    // Y samples hit exact texel centers (x + 0.5)/W, (y + 0.5)/H so luma stays crisp.
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
     gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, width, height, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
@@ -315,6 +423,15 @@ export class GpuYuv420Converter {
     this.pending = [];
     this.nextPbo = 0;
     this._lastSyncWarnAtMs = -Infinity;
+
+    if (this.isSharedContext) {
+      gl.activeTexture(prevActiveTex);
+      gl.bindTexture(gl.TEXTURE_2D, prevTex2d);
+      gl.bindVertexArray(prevVao);
+      gl.bindBuffer(gl.ARRAY_BUFFER, prevArrayBuf);
+      gl.bindBuffer(gl.PIXEL_PACK_BUFFER, prevPackBuf);
+      gl.bindFramebuffer(gl.FRAMEBUFFER, prevFbo);
+    }
   }
 
   _warnSyncIssue(reason) {
@@ -326,10 +443,43 @@ export class GpuYuv420Converter {
 
   _renderSourceToPbo(sourceCanvas, pbo) {
     const { gl } = this;
-    gl.activeTexture(gl.TEXTURE0);
+    const shared = this.isSharedContext;
+    let prevFbo, prevVp, prevProg, prevVao, prevActiveTex, prevTex2d, prevPackBuf;
+    let prevScissor, prevBlend, prevDepth, prevCull, prevStencil, prevColorMask;
+    if (shared) {
+      prevFbo = gl.getParameter(gl.FRAMEBUFFER_BINDING);
+      prevVp = gl.getParameter(gl.VIEWPORT);
+      prevProg = gl.getParameter(gl.CURRENT_PROGRAM);
+      prevVao = gl.getParameter(gl.VERTEX_ARRAY_BINDING);
+      prevActiveTex = gl.getParameter(gl.ACTIVE_TEXTURE);
+      prevPackBuf = gl.getParameter(gl.PIXEL_PACK_BUFFER_BINDING);
+      prevScissor = gl.isEnabled(gl.SCISSOR_TEST);
+      prevBlend = gl.isEnabled(gl.BLEND);
+      prevDepth = gl.isEnabled(gl.DEPTH_TEST);
+      prevCull = gl.isEnabled(gl.CULL_FACE);
+      prevStencil = gl.isEnabled(gl.STENCIL_TEST);
+      prevColorMask = gl.getParameter(gl.COLOR_WRITEMASK);
+      gl.activeTexture(gl.TEXTURE0);
+      prevTex2d = gl.getParameter(gl.TEXTURE_BINDING_2D);
+      gl.disable(gl.SCISSOR_TEST);
+      gl.disable(gl.BLEND);
+      gl.disable(gl.DEPTH_TEST);
+      gl.disable(gl.CULL_FACE);
+      gl.disable(gl.STENCIL_TEST);
+      gl.colorMask(true, true, true, true);
+    } else {
+      gl.activeTexture(gl.TEXTURE0);
+    }
+
     gl.bindTexture(gl.TEXTURE_2D, this.srcTex);
-    gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
-    gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, gl.RGBA, gl.UNSIGNED_BYTE, sourceCanvas);
+    if (shared) {
+      // Read directly from the default framebuffer on the same WebGL2 context (GPU-to-GPU copy).
+      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+      gl.copyTexSubImage2D(gl.TEXTURE_2D, 0, 0, 0, 0, 0, this.width, this.height);
+    } else {
+      gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
+      gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, gl.RGBA, gl.UNSIGNED_BYTE, sourceCanvas);
+    }
 
     gl.bindFramebuffer(gl.FRAMEBUFFER, this.fbo);
     gl.viewport(0, 0, this.packW, this.packH);
@@ -339,6 +489,7 @@ export class GpuYuv420Converter {
     gl.uniform1i(this.uHeight, this.height);
     gl.uniform1f(this.uInvW, 1 / this.width);
     gl.uniform1f(this.uInvH, 1 / this.height);
+    gl.uniform1i(this.uFlipY, shared ? 1 : 0);
 
     gl.bindVertexArray(this.vao);
     gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
@@ -346,8 +497,25 @@ export class GpuYuv420Converter {
 
     gl.bindBuffer(gl.PIXEL_PACK_BUFFER, pbo);
     gl.readPixels(0, 0, this.packW, this.packH, gl.RGBA, gl.UNSIGNED_BYTE, 0);
-    gl.bindBuffer(gl.PIXEL_PACK_BUFFER, null);
-    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+
+    if (shared) {
+      gl.bindBuffer(gl.PIXEL_PACK_BUFFER, prevPackBuf);
+      gl.bindFramebuffer(gl.FRAMEBUFFER, prevFbo);
+      gl.viewport(prevVp[0], prevVp[1], prevVp[2], prevVp[3]);
+      gl.useProgram(prevProg);
+      gl.bindVertexArray(prevVao);
+      gl.bindTexture(gl.TEXTURE_2D, prevTex2d);
+      gl.activeTexture(prevActiveTex);
+      if (prevScissor) gl.enable(gl.SCISSOR_TEST); else gl.disable(gl.SCISSOR_TEST);
+      if (prevBlend) gl.enable(gl.BLEND); else gl.disable(gl.BLEND);
+      if (prevDepth) gl.enable(gl.DEPTH_TEST); else gl.disable(gl.DEPTH_TEST);
+      if (prevCull) gl.enable(gl.CULL_FACE); else gl.disable(gl.CULL_FACE);
+      if (prevStencil) gl.enable(gl.STENCIL_TEST); else gl.disable(gl.STENCIL_TEST);
+      gl.colorMask(prevColorMask[0], prevColorMask[1], prevColorMask[2], prevColorMask[3]);
+    } else {
+      gl.bindBuffer(gl.PIXEL_PACK_BUFFER, null);
+      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    }
   }
 
   async _waitFence(sync) {
@@ -390,9 +558,10 @@ export class GpuYuv420Converter {
       reuseBuffer instanceof Uint8Array && reuseBuffer.byteLength === this.i420Size
         ? reuseBuffer
         : new Uint8Array(this.i420Size);
+    const prevPackBuf = this.isSharedContext ? gl.getParameter(gl.PIXEL_PACK_BUFFER_BINDING) : null;
     gl.bindBuffer(gl.PIXEL_PACK_BUFFER, slot.pbo);
     gl.getBufferSubData(gl.PIXEL_PACK_BUFFER, 0, out);
-    gl.bindBuffer(gl.PIXEL_PACK_BUFFER, null);
+    gl.bindBuffer(gl.PIXEL_PACK_BUFFER, prevPackBuf);
     return { meta: slot.meta, data: out };
   }
 

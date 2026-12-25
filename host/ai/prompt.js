@@ -534,7 +534,7 @@ ${JSON.stringify(example, null, 2)}
 
 ## 扩展运镜、演出特效与声音字段（可直接写在对应 beat 顶层）
 按剧情动机选用，静坐日常对话不强求填满；所有开启的状态效果（DoF/Role/Tilt/Brightness/Frame/PostEffect/CameraShake/Look）在转折结束或离场前需成对收回。只能使用下方清单里已有的名称，数值不要越界。
-- focusDuration / trackDuration / moveDuration / ease / cameraDelay / focusSharp / focusTargetHead：focusDuration/trackDuration 0~20 秒（0=硬切，${fixed(OFFICIAL_TARGETS.focusDurationDefault, 1)} 常见；与同拍 zoom/pan/pedestal 并用时 focusDuration 保持 0，避免同轴 tween 冲突）；ease 可选 OutQuad / OutSine / Linear / OutQuint / InOutSine / InOutQuad（Zoom/PanV2 >= 0.8s 默认 OutSine，>= 4s 默认 Linear）；cameraDelay 0~20s；focusSharp: true 清掉景深；focusTargetHead: true 瞄准单人头部高度。
+- focusDuration / trackDuration / moveDuration / ease / cameraDelay / focusSharp / focusTargetHead：focusDuration/trackDuration 0~20 秒（省略时按推近 0.35s / 拉回 0.55s / 横移 0.4~0.5s / 单独 track 0.5s 自动平滑过渡；仅在刻意要瞬切时写 0）；ease 可选 OutQuad / OutSine / Linear / OutQuint / InOutSine / InOutQuad（Zoom/PanV2 >= 0.8s 默认 OutSine，>= 4s 默认 Linear）；cameraDelay 0~20s；focusSharp: true 清掉景深；focusTargetHead: true 瞄准单人头部高度。
 - pedestal / pedestalDuration：Y 偏移 -4~5，duration 0~20，默认 1.5；本场建议 ${budgetCount(0, direction.pedestal)} 次（如蹲下查找时 "pedestal": -0.25，静坐对话可为 0）。
 - pan / panDuration / panFocusSlide：角度 -30~30，duration 0~20，focus slide 0~1；本场建议 ${budgetCount(0, direction.panV2)} 次（如多句倾诉 "pan": -8, "panDuration": 4, "ease": "OutSine"，静坐对话可为 0）。
 - dof / dofDuration / dofLayers / dofTarget：强度 0~1，duration 0.5~10，layers 0（背景虚化，默认）/ 2（角色虚化）；本场建议 ${budgetCount(0, direction.dof)} 次（"dof": 0.5, "dofLayers": 0）。**背景虚化用 dofLayers: 0 不需 target；dofLayers: 2 必须写 dofTarget 指向非聚焦角色（绝不虚化聚焦说话者）。**
@@ -547,8 +547,8 @@ ${JSON.stringify(example, null, 2)}
 - brightness / shake / cameraShake / flash / talkWindow / hideTalk / thought / ignoreLipSync：brightness {"target": "bg"|"cast"|castId, "value": 0~1, "duration"?}；shake {"target": "ui"|"stage"|"all"|castId, "power": 0.2~10, "duration"?}（惊呼用 target: "ui"）；cameraShake "start"|"stop"（配 cameraShakeStrength 0.01~20）；flash true；talkWindow "default"|"center"；hideTalk true；thought/ignoreLipSync true。
 - se / seDuration / seDelay / seStop：se 必须是站点声音清单里的 cue（清单为 (none) 时不要写 se/seStop）；duration 0.5~10，delay 0~10；seStop 与 se 互斥。
 - motionFadeIn / motionWait：fade -1~2，wait 布尔；默认 ${OFFICIAL_TARGETS.motionFadeInDefault}/false，只在明确需要节奏时写。
-示例（只演示字段位置，不要照抄数值；同一拍 Focus 与慢推/环绕并用时 focusDuration 为 0）：
-{"say": "a", "text": "……嗯。", "focus": 5, "camera": "middle", "track": 0.2, "focusDuration": 0, "trackDuration": 0,
+示例（只演示字段位置，不要照抄数值；省略 focusDuration/trackDuration 即自动平滑过渡）：
+{"say": "a", "text": "……嗯。", "focus": 5, "camera": "middle", "track": 0.2,
  "pedestal": -0.2, "pedestalDuration": 1.5,
  "pan": 12, "panDuration": 2.5, "panFocusSlide": 0.5, "dof": 0.4, "dofDuration": 1.5, "dofLayers": 2,
  "look": -0.4, "lookY": 0.1, "lookDuration": 0.5, ${exampleSe ? `"se": ${JSON.stringify(exampleSe)}, "seDuration": 2, "seDelay": 0.2, ` : ""}"motionFadeIn": ${OFFICIAL_TARGETS.motionFadeInDefault}, "motionWait": false}

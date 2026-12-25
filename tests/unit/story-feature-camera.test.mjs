@@ -175,6 +175,21 @@ test("Tilt / Role / Pan: camera rotations after the prologue (Overlay: nothing)"
   assert.deepEqual(t.ctx.camera.calls[2], ["ry", 5, 1, 1]);
   assert.equal(t.ctx.field.field.localEuler.y, 5);
   assert.equal(t.ctx.background.field.localEuler.y, 5);
+  // Focus resets any active Pan field rotation along with the camera yaw
+  t.ctx.field.focusPoint = () => ({ x: 0, y: 0, z: 0 });
+  t.ctx.field.rotateCharacterStagesY = () => Promise.resolve();
+  t.ctx.fieldRenderer.applyCurvedLensIntensityRateByCameraDistance = () => Promise.resolve();
+  t.ctx.camera.move = () => Promise.resolve();
+  t.ctx.camera.zoom = () => Promise.resolve();
+  t.p.session.focusDataSettings = {
+    _focusEase: "OutQuad",
+    _backgroundBlurEnabled: false,
+    _characterBlurEnabled: false,
+    _focusData: [{ _cameraDistance: 2, _fieldZoomOffsetY: 0, _fieldZoomRatio: 1.4, _characterHeadFocusOffsetY: 0 }],
+  };
+  await settledFrame(t.loop, commandHandler("Focus")({ cmd: "Focus", PositionType: 5, CameraDistance: 2, Duration: 0.5 }, t.p));
+  assert.equal(t.ctx.field.field.localEuler.y, 0);
+  assert.equal(t.ctx.background.field.localEuler.y, 0);
   const o = makePlayer({ overlay: true });
   await commandHandler("Tilt")({ cmd: "Tilt", Parameter1: "5" }, o.p);
   assert.deepEqual(o.ctx.camera.calls, []);

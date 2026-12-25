@@ -586,11 +586,27 @@ const createPipeCapture = ({ jobId, canvas, width, height, quality }) => {
   };
 };
 
+const preferredRustPipeFormat = ({ encoder = "auto", gpu = false } = {}) => {
+  const enc = String(encoder || "auto").toLowerCase();
+  if (enc === "intel" || enc === "qsv" || enc === "intellower" || enc === "intellowpower" || enc === "vaapi" || enc === "amd" || enc === "amf") {
+    return "nv12";
+  }
+  if (enc === "libx264" || enc === "libx265" || enc === "cpu" || enc === "software" || enc === "nvidia" || enc === "nvenc" || enc === "videotoolbox" || enc === "vt") {
+    return "yuv420p";
+  }
+  // Auto mode on Linux with GPU typically hits VAAPI/QSV, both of which consume NV12 natively.
+  const ua = `${navigator.platform || ""} ${navigator.userAgent || ""}`;
+  return gpu && /linux/i.test(ua) ? "nv12" : "yuv420p";
+};
+
 const createRustWsPipeCapture = async ({
-  pipeVideoFile, canvas, width, height, fps, videoCodec = "h264", encoder = "auto", crf = 20, preset = "veryfast",
+  pipeVideoFile, canvas, gl = null, width, height, fps, videoCodec = "h264", encoder = "auto", crf = 20, preset = "veryfast", gpu = false,
 }) => {
   if (!pipeVideoFile || !GpuYuv420Converter.isSupportedDimensions(width, height)) return null;
-  const gpuYuv = GpuYuv420Converter.tryCreate(width, height, { pboCount: 4 });
+  const pipeFormat = preferredRustPipeFormat({ encoder, gpu });
+  const gpuYuv =
+    GpuYuv420Converter.tryCreateShared(gl, width, height, { pboCount: 4, pixelFormat: pipeFormat }) ||
+    GpuYuv420Converter.tryCreate(width, height, { pboCount: 4, pixelFormat: pipeFormat });
   if (!gpuYuv) return null;
   const bridge = await connectRustBridge();
   if (!bridge) {
@@ -606,7 +622,7 @@ const createRustWsPipeCapture = async ({
       width,
       height,
       fps,
-      format: "yuv420p",
+      format: pipeFormat,
       codec: videoCodec === "hevc" ? "hevc" : "h264",
       encoder,
       crf,
@@ -687,9 +703,11 @@ const createRustWsPipeCapture = async ({
   };
 };
 
-const createRawHttpPipeCapture = ({ jobId, canvas, width, height }) => {
+const createRawHttpPipeCapture = ({ jobId, canvas, gl = null, width, height }) => {
   if (!GpuYuv420Converter.isSupportedDimensions(width, height)) return null;
-  const gpuYuv = GpuYuv420Converter.tryCreate(width, height, { pboCount: 4 });
+  const gpuYuv =
+    GpuYuv420Converter.tryCreateShared(gl, width, height, { pboCount: 4 }) ||
+    GpuYuv420Converter.tryCreate(width, height, { pboCount: 4 });
   if (!gpuYuv) return null;
   const rawUrl = `/job/${encodeURIComponent(jobId)}/rawframe`;
   const repeatUrl = `/job/${encodeURIComponent(jobId)}/frame-repeat`;
@@ -740,7 +758,7 @@ const createRawHttpPipeCapture = ({ jobId, canvas, width, height }) => {
 };
 
 const createWebCodecsCapture = async ({
-  jobId, canvas, width, height, fps, codec, codecFamily = "avc", bitrate, mp4File = "", useRustExporter = true,
+  jobId, canvas, gl = null, width, height, fps, codec, codecFamily = "avc", bitrate, mp4File = "", useRustExporter = true,
 }) => {
   const muxer = new StreamingMp4Muxer({ width, height, fps, codec: codecFamily });
   let bridge = null;
@@ -763,7 +781,9 @@ const createWebCodecsCapture = async ({
                { "content-type": "application/octet-stream" }, { label: "mp4start", attempts: 3 });
   }
 
-  const gpuYuv = GpuYuv420Converter.tryCreate(width, height, { pboCount: 4 });
+  const gpuYuv =
+    GpuYuv420Converter.tryCreateShared(gl, width, height, { pboCount: 4 }) ||
+    GpuYuv420Converter.tryCreate(width, height, { pboCount: 4 });
   const i420Pool = gpuYuv
     ? new RawFrameBufferPool({ frameBytes: gpuYuv.frameByteLength, batchFrames: 1, maxSinglePoolSize: 5 })
     : null;
@@ -937,7 +957,7 @@ const createCapturePipeline = async ({
   if (probe.useWebCodecs) {
     try {
       return await createWebCodecsCapture({
-        jobId, canvas, width, height, fps,
+        jobId, canvas, gl, width, height, fps,
         codec: probe.codec, codecFamily: probe.codecFamily || "avc", bitrate: probe.bitrate, mp4File, useRustExporter,
       });
     } catch (e) {
@@ -946,12 +966,12 @@ const createCapturePipeline = async ({
   }
   if (useRustExporter !== false && !watermark && pipeVideoFile) {
     const wsPipe = await createRustWsPipeCapture({
-      pipeVideoFile, canvas, width, height, fps, videoCodec, encoder, crf, preset,
+      pipeVideoFile, canvas, gl, width, height, fps, videoCodec, encoder, crf, preset, gpu,
     }).catch(() => null);
     if (wsPipe) return wsPipe;
   }
   if (rawHttpPipe && !watermark) {
-    const rawHttp = createRawHttpPipeCapture({ jobId, canvas, width, height });
+    const rawHttp = createRawHttpPipeCapture({ jobId, canvas, gl, width, height });
     if (rawHttp) return rawHttp;
   }
   return createPipeCapture({ jobId, canvas, width, height, quality });

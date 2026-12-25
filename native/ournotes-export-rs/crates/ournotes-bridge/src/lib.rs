@@ -618,16 +618,15 @@ fn handle_connection(
                 let kind = bin[4];
                 let flags = bin[5];
                 let offset_or_count = u64::from_le_bytes(bin[8..16].try_into().unwrap());
-                let payload = &bin[16..];
 
                 let op_res = match (kind, targets.get_mut(&stream_id)) {
                     (KIND_WRITE_FILE_AT, Some(StreamTarget::File(sink))) => {
-                        sink.write_at(offset_or_count, payload)
+                        sink.write_at(offset_or_count, &bin[16..])
                     }
                     (KIND_PIPE_FRAME, Some(StreamTarget::Pipe(pipe))) => {
                         let repeat = (offset_or_count.max(1)).min(u64::from(u32::MAX)) as u32;
                         let dedup = if (flags & 2) != 0 { Some(true) } else { None };
-                        pipe.write_chunk(payload, Some(1), repeat, dedup)
+                        pipe.write_chunk_owned(bin, 16, Some(1), repeat, dedup)
                     }
                     (KIND_REPEAT_FRAME, Some(StreamTarget::Pipe(pipe))) => {
                         let repeat = offset_or_count.min(u64::from(u32::MAX)) as u32;

@@ -375,8 +375,8 @@ test("director beats compile to focus, timed actions, fades, pauses and silent a
     { cmd: "In", TargetName: "a", PositionType: 3, IsNoWait: 1, MotionName: "mtn_idle01_L" },
     { cmd: "In", TargetName: "b", PositionType: 7, IsNoWait: 1 },
     { cmd: "Focus", PositionType: 3, CameraDistance: 3 },
-    // the line's own camera (a wider distance eases back over 0.5 s), then the speaker's motion and the reactions
-    { cmd: "Focus", PositionType: 7, CameraDistance: 1, Duration: 0.5, IsNoWait: 1 },
+    // the line's own camera (a wider distance eases back over 0.55 s), then the speaker's motion and the reactions
+    { cmd: "Focus", PositionType: 7, CameraDistance: 1, Duration: 0.55, IsNoWait: 1 },
     { cmd: "Motion", TargetName: "a", MotionName: "mtn_smile01_L", MotionFadeIn: -1, ExpressionName: "exp_idle01" },
     { cmd: "Talk", AdvTextID: "custom_line_1", TargetName: "a", TargetTextIDs: ["custom_name_a"], TargetTextColors: ["#FFFFFF"],
       HostActions: [{ at: 0.45, TargetName: "b", MotionFadeIn: 0.15, ExpressionName: "exp_idle01" },
@@ -404,24 +404,26 @@ test("director beats compile to focus, timed actions, fades, pauses and silent a
   ]);
 });
 
-test("official close-ups: 2.8x and 4x, cut in, ease back, and a cast focus aims at its slot", () => {
+test("official close-ups: 2.8x and 4x animate smoothly by default, and a cast focus aims at its slot", () => {
   const c = compiled(script([
     { scene: "garden", camera: "middle", focus: 5, positions: { a: "left", b: "right" } },
     { say: "a", text: "One." },
-    { say: "b", text: "Two.", focus: "b", camera: "close" },          // 2 -> 4: hard cut to b's slot
-    { say: "a", text: "Three.", focus: "a", camera: "close" },        // 4 -> 4 across: hard cut
-    { say: "b", text: "Four.", focus: 5, camera: "middle" },          // 4 -> 2: ease back
+    { say: "b", text: "Two.", focus: "b", camera: "close" },          // 2 -> 4: 0.35 s push in
+    { say: "a", text: "Three.", focus: "a", camera: "close" },        // 4 -> 4 across: 0.4 s pan (blocks while off-screen)
+    { say: "b", text: "Four.", focus: 5, camera: "middle" },          // 4 -> 2: 0.55 s pull back (blocks while off-screen)
     { say: "a", text: "Five.", focus: "b" },                          // 2 -> 2 across: 0.5 s pan
-    { say: "b", text: "Six.", focus: "a", camera: "very-close" },     // 2 -> 5: hard cut
+    { say: "b", text: "Six.", focus: "a", camera: "very-close" },     // 2 -> 5: 0.35 s push in
+    { say: "a", text: "Seven.", focus: "b", camera: "close", focusDuration: 0 }, // explicit 0: hard cut
   ]));
   const focusRows = strip(c.episode.commands).filter((r) => r.cmd === "Focus");
   assert.deepEqual(focusRows, [
     { cmd: "Focus", PositionType: 5, CameraDistance: 2 },
-    { cmd: "Focus", PositionType: 7, CameraDistance: 4, TargetName: "b", IsNoWait: 1 },
-    { cmd: "Focus", PositionType: 3, CameraDistance: 4, TargetName: "a", IsNoWait: 1 },
-    { cmd: "Focus", PositionType: 5, CameraDistance: 2, IsNoWait: 1 },
+    { cmd: "Focus", PositionType: 7, CameraDistance: 4, TargetName: "b", Duration: 0.35, IsNoWait: 1 },
+    { cmd: "Focus", PositionType: 3, CameraDistance: 4, TargetName: "a", Duration: 0.4 },
+    { cmd: "Focus", PositionType: 5, CameraDistance: 2, Duration: 0.55 },
     { cmd: "Focus", PositionType: 7, CameraDistance: 2, Duration: 0.5, IsNoWait: 1 },
-    { cmd: "Focus", PositionType: 3, CameraDistance: 5, TargetName: "a", IsNoWait: 1 },
+    { cmd: "Focus", PositionType: 3, CameraDistance: 5, TargetName: "a", Duration: 0.35, IsNoWait: 1 },
+    { cmd: "Focus", PositionType: 7, CameraDistance: 4, TargetName: "b", IsNoWait: 1 },
   ]);
 });
 
@@ -458,7 +460,7 @@ test("a Track follows the Focus duration; cameraDuration is the no-Focus fallbac
     { cmd: "Focus", PositionType: 5, CameraDistance: 2, Duration: 1, IsNoWait: 1 },
     { cmd: "Track", Parameter1: "0.5", Duration: 1, IsNoWait: 1 },
     { cmd: "Track", Parameter1: "0.7", Duration: 2.5, IsNoWait: 1 },
-    { cmd: "Track", Parameter1: "0.2", IsNoWait: 1 },
+    { cmd: "Track", Parameter1: "0.2", Duration: 0.5, IsNoWait: 1 },
   ]);
 });
 
@@ -654,10 +656,10 @@ test("track, focus points and pre-line reactions compile to the game's continuou
     // the scene establishes a two-shot with a focus point between the two slots plus a pan
     { cmd: "Focus", PositionType: 5, CameraDistance: 3 },
     { cmd: "Track", Parameter1: "0.5", IsNoWait: 1 },
-    // the line eases from the group to a focus point between far-left and left over 0.5 s, pans with it, reacts,
+    // the line eases from the group to a focus point between far-left and left over 0.55 s, pans with it, reacts,
     // then speaks and looks over
-    { cmd: "Focus", PositionType: 2, CameraDistance: 2, Duration: 0.5, IsNoWait: 1 },
-    { cmd: "Track", Parameter1: "-0.3", Duration: 0.5, IsNoWait: 1 },
+    { cmd: "Focus", PositionType: 2, CameraDistance: 2, Duration: 0.55, IsNoWait: 1 },
+    { cmd: "Track", Parameter1: "-0.3", Duration: 0.55, IsNoWait: 1 },
     { cmd: "Expression", TargetName: "b", ExpressionName: "exp_idle01", MotionFadeIn: -1 },
     { cmd: "Motion", TargetName: "a", MotionName: "mtn_smile01_L", MotionFadeIn: -1, ExpressionName: "exp_idle01" },
     { cmd: "LookTarget", TargetName: "a", PositionType: 7, Duration: 0.2, IsNoWait: 1 },
@@ -1299,30 +1301,33 @@ test("Frame/PostEffect stops never toggle inactive effects on, and Hide_anime re
   );
 });
 
-test("close shots auto-target head height unless focusTargetHead is false, and off-screen jumps never run slow IsNoWait pull-backs", () => {
+test("close shots auto-target head height unless focusTargetHead is false, and smooth transitions stay in sync with compound moves", () => {
   const s = script([
     { scene: "garden", camera: "near", focus: 5, positions: { a: "far-left", c: "center", b: "far-right" } },
     { say: "a", text: "一。", camera: "close", focus: "a" },
     // Speaker b is at far-right (+2.10) while cam is at far-left (-2.10) in close (2.8x):
-    // pulling out to near/center snaps in 0s so b is never off-screen mid-transition.
+    // pulling out to near/center animates smoothly and blocks before Talk so b is framed before speaking.
     { say: "b", text: "二。", camera: "near", focus: 5 },
     // Explicit focusDuration on a say beat when speaker is off-screen blocks before Talk.
     { say: "a", text: "三。", camera: "close", focus: "a", focusTargetHead: false },
     { say: "b", text: "四。", camera: "near", focus: 5, focusDuration: 0.5 },
-    // Same-beat Zoom/PanV2/Pedestal snaps auto Focus/Track to 0s to avoid AdvCamera._axis tween collisions.
+    // Same-beat Zoom/PanV2/Pedestal keeps smooth auto Focus/Track durations; explicit 0 still hard-cuts.
     { say: "a", text: "五。", camera: "near", focus: 5, zoom: 1.08, zoomDuration: 3 },
     { say: "b", text: "六。", camera: "middle", focus: "b", track: 0.2, pan: 10, panDuration: 2 },
+    { say: "a", text: "七。", camera: "close", focus: "a", track: 0.1, focusDuration: 0 },
   ], { cast: { a: { model: "m_a", name: "Ann" }, b: { model: "m_b", name: "Bea" }, c: { model: "m_a", name: "Cat" } } });
   const rows = strip(compiled(s).episode.commands);
   const focusRows = rows.filter((r) => r.cmd === "Focus");
   const trackRows = rows.filter((r) => r.cmd === "Track");
-  assert.deepEqual(focusRows[1], { cmd: "Focus", PositionType: 1, CameraDistance: 4, TargetName: "a", IsNoWait: 1 });
-  assert.deepEqual(focusRows[2], { cmd: "Focus", PositionType: 5, CameraDistance: 1, IsNoWait: 1 }, "off-screen auto pull-back hard-cuts in 0s");
+  assert.deepEqual(focusRows[1], { cmd: "Focus", PositionType: 1, CameraDistance: 4, TargetName: "a", Duration: 0.35, IsNoWait: 1 });
+  assert.deepEqual(focusRows[2], { cmd: "Focus", PositionType: 5, CameraDistance: 1, Duration: 0.55 }, "off-screen pull-back animates and blocks before Talk");
   assert.equal(focusRows[3].TargetName, undefined, "explicit focusTargetHead: false suppresses TargetName");
   assert.deepEqual(focusRows[4], { cmd: "Focus", PositionType: 5, CameraDistance: 1, Duration: 0.5 }, "explicit duration while off-screen blocks without IsNoWait");
-  assert.deepEqual(focusRows[5], { cmd: "Focus", PositionType: 5, CameraDistance: 1, IsNoWait: 1 }, "same-beat Zoom snaps Focus to 0s");
-  assert.deepEqual(focusRows[6], { cmd: "Focus", PositionType: 9, CameraDistance: 2, IsNoWait: 1 }, "same-beat PanV2 snaps Focus to 0s");
-  assert.deepEqual(trackRows[0], { cmd: "Track", Parameter1: "0.2", IsNoWait: 1 }, "same-beat PanV2 snaps Track to 0s");
+  assert.deepEqual(focusRows[5], { cmd: "Focus", PositionType: 5, CameraDistance: 1, IsNoWait: 1 }, "unchanged shot with same-beat Zoom needs no redundant Focus tween");
+  assert.deepEqual(focusRows[6], { cmd: "Focus", PositionType: 9, CameraDistance: 2, Duration: 0.35, IsNoWait: 1 }, "same-beat PanV2 keeps smooth Focus push-in");
+  assert.deepEqual(trackRows[0], { cmd: "Track", Parameter1: "0.2", Duration: 0.35, IsNoWait: 1 }, "same-beat PanV2 keeps Track aligned with Focus duration");
+  assert.deepEqual(focusRows[7], { cmd: "Focus", PositionType: 1, CameraDistance: 4, TargetName: "a", IsNoWait: 1 }, "explicit focusDuration: 0 hard-cuts");
+  assert.deepEqual(trackRows[1], { cmd: "Track", Parameter1: "0.1", IsNoWait: 1 }, "explicit focusDuration: 0 keeps paired Track instant");
 });
 
 test("left slots compile motions with _L, right slots with _R, and center with _C", () => {
