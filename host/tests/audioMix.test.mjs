@@ -273,3 +273,28 @@ test("mixAudio applies category volume events (SoundVolume)", async () => {
   for (let f = 48000; f < 96000; f++) tailPeak = Math.max(tailPeak, Math.abs(b.readInt16LE(44 + f * 4)));
   assert.equal(tailPeak, 0, "Bgm muted by volume=0 event after t=1s");
 });
+
+test("mixAudio soft-limits summed peaks under -1.0 dBFS instead of hard-clipping at 0 dBFS", async () => {
+  const dir = tmpDir(), cues = path.join(dir, "cues");
+  fs.mkdirSync(cues);
+  sineWav(path.join(cues, "1.wav"), { freq: 440, amp: 0.95, seconds: 0.5 });
+  sineWav(path.join(cues, "2.wav"), { freq: 440, amp: 0.95, seconds: 0.5 });
+  const report = {
+    frames: 15, fps: 30,
+    events: [
+      { type: "play", t: 0, id: 1, soundId: 1, startSec: 0, loop: false, speed: 1, category: 2, cueCategories: ["Voice"], volume: 1 },
+      { type: "play", t: 0, id: 2, soundId: 2, startSec: 0, loop: false, speed: 1, category: 2, cueCategories: ["Voice"], volume: 1 },
+    ],
+    cues: {
+      "1": { file: "1.wav", sampleRate: 48000, samples: 24000, channels: 1, categories: ["Voice"] },
+      "2": { file: "2.wav", sampleRate: 48000, samples: 24000, channels: 1, categories: ["Voice"] },
+    },
+  };
+  const out = await mixAudio({ report, cuesDir: cues, sampleRate: 48000, logger: quietLogger() });
+  assert.ok(out);
+  const b = fs.readFileSync(out.file);
+  let peak = 0;
+  for (let i = 44; i + 1 < b.length; i += 2) peak = Math.max(peak, Math.abs(b.readInt16LE(i)));
+  const ceiling = Math.ceil(0.8912509 * 32768);
+  assert.ok(peak > 24000 && peak <= ceiling, `expected soft-limited peak <= ${ceiling}, got ${peak}`);
+});

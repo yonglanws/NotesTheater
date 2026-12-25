@@ -231,8 +231,20 @@ export const mixAudio = async ({ report, cuesDir, predecoded = null, sampleRate 
     if (wrote) mixed++;
   }
   if (!mixed) return null;
-  // clamp (hard limit, the game's mixer does not clip the buses together either)
-  for (let i = 0; i < out.length; i++) out[i] = out[i] > 1 ? 1 : out[i] < -1 ? -1 : out[i];
+  // Soft-knee peak limiter targeting -1.0 dBFS (0.89125) ceiling so summed voice/BGM/SE transients
+  // never hard-clip at 0.0 dBFS while leaving normal levels (<= -2.5 dBFS) untouched.
+  const LIMITER_KNEE = 0.75;
+  const LIMITER_CEILING = 0.8912509;
+  const LIMITER_RANGE = LIMITER_CEILING - LIMITER_KNEE;
+  for (let i = 0; i < out.length; i++) {
+    const x = out[i];
+    if (!Number.isFinite(x)) { out[i] = 0; continue; }
+    const abs = Math.abs(x);
+    if (abs > LIMITER_KNEE) {
+      const shaped = LIMITER_KNEE + LIMITER_RANGE * Math.tanh((abs - LIMITER_KNEE) / LIMITER_RANGE);
+      out[i] = Math.sign(x) * Math.min(LIMITER_CEILING, shaped);
+    }
+  }
   const file = path.join(cuesDir, "..", "audio.wav");
   const wav = writeWav(file, 2, sampleRate, out);
   return { file, ...wav, duration, mixed };

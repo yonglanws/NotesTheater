@@ -1378,8 +1378,26 @@ fn mix_bgm_plan(
     }
 }
 
+// Soft-knee peak limiter targeting -1.0 dBFS (0.89125) ceiling so summed voice/BGM/SE transients
+// never hard-clip at 0.0 dBFS while leaving normal levels (<= -2.5 dBFS) untouched.
+const LIMITER_KNEE: f32 = 0.75;
+const LIMITER_CEILING: f32 = 0.891_250_9;
+
+fn soft_limit_sample(sample: f32) -> f32 {
+    if !sample.is_finite() {
+        return 0.0;
+    }
+    let abs = sample.abs();
+    if abs <= LIMITER_KNEE {
+        return sample;
+    }
+    let range = LIMITER_CEILING - LIMITER_KNEE;
+    let shaped = LIMITER_KNEE + range * ((abs - LIMITER_KNEE) / range).tanh();
+    sample.signum() * shaped.min(LIMITER_CEILING)
+}
+
 fn float_to_i16_sample(sample: f32) -> i16 {
-    let clamped = sample.clamp(-1.0, 1.0);
+    let clamped = soft_limit_sample(sample).clamp(-1.0, 1.0);
     if clamped < 0.0 {
         (clamped * 32768.0).round() as i16
     } else {
@@ -1744,5 +1762,16 @@ mod tests {
         assert!(res.ok);
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn soft_limit_sample_keeps_headroom_and_preserves_normal_levels() {
+        assert_eq!(soft_limit_sample(0.5), 0.5);
+        assert_eq!(soft_limit_sample(-0.75), -0.75);
+        assert_eq!(soft_limit_sample(f32::NAN), 0.0);
+        let limited = soft_limit_sample(1.5);
+        assert!(limited > LIMITER_KNEE && limited <= LIMITER_CEILING);
+        let limited_neg = soft_limit_sample(-1.5);
+        assert!(limited_neg < -LIMITER_KNEE && limited_neg >= -LIMITER_CEILING);
     }
 }
