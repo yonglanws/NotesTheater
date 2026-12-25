@@ -398,17 +398,30 @@ export const extractPersonaAliases = (text, name, file = "") => {
       out.add(key);
       if (key.startsWith("sub_")) out.add(key.slice(4));
     }
+    const explicitAliases = new Set([baseName]);
+    if (nameLine.includes("亦作")) {
+      for (const m of nameLine.matchAll(/亦作\s*([\u4e00-\u9fff]{2,6})/g)) {
+        out.add(m[1]);
+        explicitAliases.add(m[1]);
+      }
+    }
+    if (nameLine.includes("真名")) {
+      for (const m of nameLine.matchAll(/真名\s*([\u4e00-\u9fff]{2,6})/g)) {
+        out.add(m[1]);
+        explicitAliases.add(m[1]);
+      }
+    }
+    if (nameLine.includes("笔名")) {
+      for (const m of nameLine.matchAll(/笔名\s*["“「『']?([\u4e00-\u9fff]{2,6})["”」』']?/g)) {
+        out.add(m[1]);
+        explicitAliases.add(m[1]);
+      }
+    }
     for (const [aliasName, keys] of Object.entries(EXTRA_NAME_KEYS)) {
-      if (text.includes(aliasName) || baseName === aliasName) {
+      if (explicitAliases.has(aliasName)) {
         out.add(aliasName);
         for (const k of keys) out.add(k);
       }
-    }
-    if (nameLine.includes("亦作")) {
-      for (const m of nameLine.matchAll(/亦作\s*([\u4e00-\u9fff]{2,6})/g)) out.add(m[1]);
-    }
-    if (nameLine.includes("真名")) {
-      for (const m of nameLine.matchAll(/真名\s*([\u4e00-\u9fff]{2,6})/g)) out.add(m[1]);
     }
   } else {
     out.add("丰川祥子(初中)");

@@ -60,6 +60,39 @@ test("a character sheet yields its name, romanized aliases and one-line role", (
   assert.match(p.prompt, /高松灯/);
 });
 
+test("built-in personas do not leak EXTRA_NAME_KEYS aliases from body mentions of teammates", () => {
+  const loaded = loadPersonaDirs([path.resolve(import.meta.dirname, "../../personas")]);
+  const byName = new Map(loaded.map((p) => [p.name, p]));
+  assert.ok(byName.size >= 29);
+
+  // Own legitimate aliases stay intact.
+  assert.ok(byName.get("泽海奏多").aliases.includes("sub_kanata"));
+  assert.ok(byName.get("泽海奏多").aliases.includes("kanata"));
+  assert.ok(byName.get("藤都子").aliases.includes("富士见夜子"));
+  assert.ok(byName.get("长崎素世").aliases.includes("长崎爽世"));
+  assert.ok(byName.get("三角初华").aliases.includes("三角初音"));
+  assert.ok(byName.get("墨提斯").aliases.includes("sub_mortis"));
+  assert.ok(byName.get("薇欧拉").aliases.includes("sub_viola"));
+
+  // Teammates mentioning them in backstory/relationships must NOT inherit those aliases.
+  const forbidden = [
+    ["泽海奏多", ["泽海奏多", "sub_kanata", "kanata"]],
+    ["薇欧拉", ["薇欧拉", "sub_viola", "viola"]],
+    ["墨提斯", ["墨提斯", "sub_mortis", "mortis"]],
+    ["长崎素世", ["长崎爽世", "soyo"]],
+    ["三角初华", ["三角初音", "uika"]],
+    ["藤都子", ["富士见夜子", "夜子老师", "miyako"]],
+  ];
+  for (const [owner, keys] of forbidden) {
+    for (const p of loaded) {
+      if (p.name === owner) continue;
+      for (const k of keys) {
+        assert.ok(!p.aliases.includes(k), `${p.name} must not inherit alias "${k}" from ${owner}`);
+      }
+    }
+  }
+});
+
 test("persona directories load every markdown file, skip PJSK folders, and an explicit entry overrides by name", () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ournotes-personas-"));
   const subActive = path.join(dir, "鸡狗");
