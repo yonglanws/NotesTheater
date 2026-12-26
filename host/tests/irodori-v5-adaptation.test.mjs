@@ -455,6 +455,26 @@ test("P2-11 defaultStyleCaption is independent fallback; clarity appends to non-
   );
 });
 
+test("v5 no-reference requestBody sends voice=none so server no_ref path resolves", () => {
+  const rf = new ttsMod.IrodoriClient({
+    irodori: { variant: "v5-rf", voiceCaption: "young female voice, clear tone" },
+  });
+  const noRef = rf.requestBody("こんにちは", { voiceCaption: "young female voice, clear tone" });
+  assert.equal(noRef.voice, "none");
+  assert.ok(!("ref_wav" in noRef.irodori) && !("ref_wavs" in noRef.irodori));
+  assert.ok(noRef.irodori.voice_caption, "voice_caption preserved");
+
+  const withRef = rf.requestBody("こんにちは", { refAudioPath: "/r.wav" });
+  assert.notEqual(withRef.voice, "none");
+  assert.equal(withRef.irodori.ref_wav, "/r.wav");
+
+  const mf = new ttsMod.IrodoriClient({ irodori: { variant: "v5-mf" } });
+  assert.equal(mf.requestBody("こんにちは", {}).voice, "none");
+
+  const v4 = new ttsMod.IrodoriClient({ irodori: { variant: "v4" } });
+  assert.equal("voice" in v4.requestBody("こんにちは", { refAudioPath: "/r.wav" }), false);
+});
+
 test("P1-8 defaultStyleCaption fallback is bucket-filtered for high-energy emotion when base is empty", () => {
   const prodDefault =
     "steady, even delivery at a moderate pace, clear articulation, gentle natural tone";

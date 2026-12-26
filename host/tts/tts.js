@@ -885,6 +885,9 @@ export class IrodoriClient {
     if (Number.isFinite(d.chunkMinChars) && d.chunkMinChars > 0)
       irodori.chunk_min_chars = d.chunkMinChars;
     if (Number.isInteger(d.seed) && d.seed >= 0) irodori.seed = d.seed;
+    // Without reference audio, send voice: "none" so the server takes its no_ref branch
+    // instead of requiring IRODORI_DEFAULT_VOICE (which returns HTTP 400 when unset).
+    if (v5 && !hasRef) body.voice = "none";
     if (Object.keys(irodori).length) body.irodori = irodori;
     return body;
   }
