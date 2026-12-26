@@ -462,101 +462,109 @@ export class GpuYuv420Converter {
   _renderSourceToPbo(sourceCanvas, pbo) {
     const { gl } = this;
     const shared = this.isSharedContext;
-    let prevFbo, prevVp, prevProg, prevVao, prevActiveTex, prevTex2d, prevPackBuf;
-    let prevScissor, prevBlend, prevDepth, prevCull, prevStencil, prevColorMask;
-    let prevPackAlign, prevPackRowLen, prevPackSkipPixels, prevPackSkipRows;
-    if (shared) {
-      prevFbo = gl.getParameter(gl.FRAMEBUFFER_BINDING);
-      prevVp = gl.getParameter(gl.VIEWPORT);
-      prevProg = gl.getParameter(gl.CURRENT_PROGRAM);
-      prevVao = gl.getParameter(gl.VERTEX_ARRAY_BINDING);
-      prevActiveTex = gl.getParameter(gl.ACTIVE_TEXTURE);
-      prevPackBuf = gl.getParameter(gl.PIXEL_PACK_BUFFER_BINDING);
-      prevPackAlign = gl.getParameter(gl.PACK_ALIGNMENT);
-      prevPackRowLen = gl.getParameter(gl.PACK_ROW_LENGTH);
-      prevPackSkipPixels = gl.getParameter(gl.PACK_SKIP_PIXELS);
-      prevPackSkipRows = gl.getParameter(gl.PACK_SKIP_ROWS);
-      prevScissor = gl.isEnabled(gl.SCISSOR_TEST);
-      prevBlend = gl.isEnabled(gl.BLEND);
-      prevDepth = gl.isEnabled(gl.DEPTH_TEST);
-      prevCull = gl.isEnabled(gl.CULL_FACE);
-      prevStencil = gl.isEnabled(gl.STENCIL_TEST);
-      prevColorMask = gl.getParameter(gl.COLOR_WRITEMASK);
+    const hasUnpackFlipY = gl.UNPACK_FLIP_Y_WEBGL !== undefined;
+    const prevFbo = gl.getParameter(gl.FRAMEBUFFER_BINDING);
+    const prevVp = gl.getParameter(gl.VIEWPORT);
+    const prevProg = gl.getParameter(gl.CURRENT_PROGRAM);
+    const prevVao = gl.getParameter(gl.VERTEX_ARRAY_BINDING);
+    const prevActiveTex = gl.getParameter(gl.ACTIVE_TEXTURE);
+    const prevPackBuf = gl.getParameter(gl.PIXEL_PACK_BUFFER_BINDING);
+    const prevPackAlign = gl.getParameter(gl.PACK_ALIGNMENT);
+    const prevPackRowLen = gl.getParameter(gl.PACK_ROW_LENGTH);
+    const prevPackSkipPixels = gl.getParameter(gl.PACK_SKIP_PIXELS);
+    const prevPackSkipRows = gl.getParameter(gl.PACK_SKIP_ROWS);
+    const prevUnpackFlipY = hasUnpackFlipY ? gl.getParameter(gl.UNPACK_FLIP_Y_WEBGL) : undefined;
+    const prevScissor = gl.isEnabled(gl.SCISSOR_TEST);
+    const prevBlend = gl.isEnabled(gl.BLEND);
+    const prevDepth = gl.isEnabled(gl.DEPTH_TEST);
+    const prevCull = gl.isEnabled(gl.CULL_FACE);
+    const prevStencil = gl.isEnabled(gl.STENCIL_TEST);
+    const prevColorMask = gl.getParameter(gl.COLOR_WRITEMASK);
+    let prevTex2d;
+    let tex2dCaptured = false;
+
+    try {
       gl.activeTexture(gl.TEXTURE0);
       prevTex2d = gl.getParameter(gl.TEXTURE_BINDING_2D);
-      gl.disable(gl.SCISSOR_TEST);
-      gl.disable(gl.BLEND);
-      gl.disable(gl.DEPTH_TEST);
-      gl.disable(gl.CULL_FACE);
-      gl.disable(gl.STENCIL_TEST);
-      gl.colorMask(true, true, true, true);
+      tex2dCaptured = true;
+      if (shared) {
+        gl.disable(gl.SCISSOR_TEST);
+        gl.disable(gl.BLEND);
+        gl.disable(gl.DEPTH_TEST);
+        gl.disable(gl.CULL_FACE);
+        gl.disable(gl.STENCIL_TEST);
+        gl.colorMask(true, true, true, true);
+      }
       gl.pixelStorei(gl.PACK_ALIGNMENT, 4);
       gl.pixelStorei(gl.PACK_ROW_LENGTH, 0);
       gl.pixelStorei(gl.PACK_SKIP_PIXELS, 0);
       gl.pixelStorei(gl.PACK_SKIP_ROWS, 0);
-    } else {
-      gl.activeTexture(gl.TEXTURE0);
-    }
 
-    gl.bindTexture(gl.TEXTURE_2D, this.srcTex);
-    if (shared) {
-      // Read directly from the default framebuffer on the same WebGL2 context (GPU-to-GPU copy).
-      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
-      if (!this._checkedCopyError && typeof gl.getError === "function") {
-        // Drain any pre-existing error once before checking the first copyTexSubImage2D.
-        while (gl.getError() !== gl.NO_ERROR) { /* clear prior error */ }
-      }
-      gl.copyTexSubImage2D(gl.TEXTURE_2D, 0, 0, 0, 0, 0, this.width, this.height);
-      if (!this._checkedCopyError && typeof gl.getError === "function") {
-        this._checkedCopyError = true;
-        const err = gl.getError();
-        if (err !== gl.NO_ERROR) {
-          this._warnSyncIssue(`copyTexSubImage2D failed with GL error ${err}; converted frames may be black`);
+      gl.bindTexture(gl.TEXTURE_2D, this.srcTex);
+      if (shared) {
+        // Read directly from the default framebuffer on the same WebGL2 context (GPU-to-GPU copy).
+        gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+        if (!this._checkedCopyError && typeof gl.getError === "function") {
+          // Drain any pre-existing error once before checking the first copyTexSubImage2D.
+          while (gl.getError() !== gl.NO_ERROR) { /* clear prior error */ }
         }
+        gl.copyTexSubImage2D(gl.TEXTURE_2D, 0, 0, 0, 0, 0, this.width, this.height);
+        if (!this._checkedCopyError && typeof gl.getError === "function") {
+          this._checkedCopyError = true;
+          const err = gl.getError();
+          if (err !== gl.NO_ERROR) {
+            this._warnSyncIssue(`copyTexSubImage2D failed with GL error ${err}; converted frames may be black`);
+          }
+        }
+      } else {
+        gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
+        gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, gl.RGBA, gl.UNSIGNED_BYTE, sourceCanvas);
       }
-    } else {
-      gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
-      gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, gl.RGBA, gl.UNSIGNED_BYTE, sourceCanvas);
-    }
 
-    gl.bindFramebuffer(gl.FRAMEBUFFER, this.fbo);
-    gl.viewport(0, 0, this.packW, this.packH);
-    gl.useProgram(this.program);
-    gl.uniform1i(this.uSource, 0);
-    gl.uniform1i(this.uWidth, this.width);
-    gl.uniform1i(this.uHeight, this.height);
-    gl.uniform1f(this.uInvW, 1 / this.width);
-    gl.uniform1f(this.uInvH, 1 / this.height);
-    gl.uniform1i(this.uFlipY, shared ? 1 : 0);
+      gl.bindFramebuffer(gl.FRAMEBUFFER, this.fbo);
+      gl.viewport(0, 0, this.packW, this.packH);
+      gl.useProgram(this.program);
+      gl.uniform1i(this.uSource, 0);
+      gl.uniform1i(this.uWidth, this.width);
+      gl.uniform1i(this.uHeight, this.height);
+      gl.uniform1f(this.uInvW, 1 / this.width);
+      gl.uniform1f(this.uInvH, 1 / this.height);
+      gl.uniform1i(this.uFlipY, shared ? 1 : 0);
 
-    gl.bindVertexArray(this.vao);
-    gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
-    gl.bindVertexArray(null);
+      gl.bindVertexArray(this.vao);
+      gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+      gl.bindVertexArray(null);
 
-    gl.bindBuffer(gl.PIXEL_PACK_BUFFER, pbo);
-    gl.readPixels(0, 0, this.packW, this.packH, gl.RGBA, gl.UNSIGNED_BYTE, 0);
-
-    if (shared) {
-      gl.bindBuffer(gl.PIXEL_PACK_BUFFER, prevPackBuf);
-      gl.pixelStorei(gl.PACK_ALIGNMENT, prevPackAlign);
-      gl.pixelStorei(gl.PACK_ROW_LENGTH, prevPackRowLen);
-      gl.pixelStorei(gl.PACK_SKIP_PIXELS, prevPackSkipPixels);
-      gl.pixelStorei(gl.PACK_SKIP_ROWS, prevPackSkipRows);
-      gl.bindFramebuffer(gl.FRAMEBUFFER, prevFbo);
-      gl.viewport(prevVp[0], prevVp[1], prevVp[2], prevVp[3]);
-      gl.useProgram(prevProg);
-      gl.bindVertexArray(prevVao);
-      gl.bindTexture(gl.TEXTURE_2D, prevTex2d);
-      gl.activeTexture(prevActiveTex);
-      if (prevScissor) gl.enable(gl.SCISSOR_TEST); else gl.disable(gl.SCISSOR_TEST);
-      if (prevBlend) gl.enable(gl.BLEND); else gl.disable(gl.BLEND);
-      if (prevDepth) gl.enable(gl.DEPTH_TEST); else gl.disable(gl.DEPTH_TEST);
-      if (prevCull) gl.enable(gl.CULL_FACE); else gl.disable(gl.CULL_FACE);
-      if (prevStencil) gl.enable(gl.STENCIL_TEST); else gl.disable(gl.STENCIL_TEST);
-      gl.colorMask(prevColorMask[0], prevColorMask[1], prevColorMask[2], prevColorMask[3]);
-    } else {
-      gl.bindBuffer(gl.PIXEL_PACK_BUFFER, null);
-      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+      gl.bindBuffer(gl.PIXEL_PACK_BUFFER, pbo);
+      gl.readPixels(0, 0, this.packW, this.packH, gl.RGBA, gl.UNSIGNED_BYTE, 0);
+    } finally {
+      // Best-effort per-call restore so one failing restore never skips the remaining GL state.
+      const restore = (fn) => { try { fn(); } catch { /* ignore restore failure */ } };
+      restore(() => gl.bindBuffer(gl.PIXEL_PACK_BUFFER, prevPackBuf));
+      restore(() => gl.pixelStorei(gl.PACK_ALIGNMENT, prevPackAlign));
+      restore(() => gl.pixelStorei(gl.PACK_ROW_LENGTH, prevPackRowLen));
+      restore(() => gl.pixelStorei(gl.PACK_SKIP_PIXELS, prevPackSkipPixels));
+      restore(() => gl.pixelStorei(gl.PACK_SKIP_ROWS, prevPackSkipRows));
+      if (hasUnpackFlipY) restore(() => gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, prevUnpackFlipY));
+      restore(() => gl.bindFramebuffer(gl.FRAMEBUFFER, prevFbo));
+      if (prevVp && prevVp.length >= 4) {
+        restore(() => gl.viewport(prevVp[0], prevVp[1], prevVp[2], prevVp[3]));
+      }
+      restore(() => gl.useProgram(prevProg));
+      restore(() => gl.bindVertexArray(prevVao));
+      if (tex2dCaptured) {
+        restore(() => gl.activeTexture(gl.TEXTURE0));
+        restore(() => gl.bindTexture(gl.TEXTURE_2D, prevTex2d));
+      }
+      restore(() => gl.activeTexture(prevActiveTex));
+      restore(() => { if (prevScissor) gl.enable(gl.SCISSOR_TEST); else gl.disable(gl.SCISSOR_TEST); });
+      restore(() => { if (prevBlend) gl.enable(gl.BLEND); else gl.disable(gl.BLEND); });
+      restore(() => { if (prevDepth) gl.enable(gl.DEPTH_TEST); else gl.disable(gl.DEPTH_TEST); });
+      restore(() => { if (prevCull) gl.enable(gl.CULL_FACE); else gl.disable(gl.CULL_FACE); });
+      restore(() => { if (prevStencil) gl.enable(gl.STENCIL_TEST); else gl.disable(gl.STENCIL_TEST); });
+      if (prevColorMask && prevColorMask.length >= 4) {
+        restore(() => gl.colorMask(prevColorMask[0], prevColorMask[1], prevColorMask[2], prevColorMask[3]));
+      }
     }
   }
 
@@ -600,10 +608,15 @@ export class GpuYuv420Converter {
       reuseBuffer instanceof Uint8Array && reuseBuffer.byteLength === this.i420Size
         ? reuseBuffer
         : new Uint8Array(this.i420Size);
-    const prevPackBuf = this.isSharedContext ? gl.getParameter(gl.PIXEL_PACK_BUFFER_BINDING) : null;
-    gl.bindBuffer(gl.PIXEL_PACK_BUFFER, slot.pbo);
-    gl.getBufferSubData(gl.PIXEL_PACK_BUFFER, 0, out);
-    gl.bindBuffer(gl.PIXEL_PACK_BUFFER, prevPackBuf);
+    const prevPackBuf = typeof gl.getParameter === "function" && gl.PIXEL_PACK_BUFFER_BINDING !== undefined
+      ? gl.getParameter(gl.PIXEL_PACK_BUFFER_BINDING)
+      : null;
+    try {
+      gl.bindBuffer(gl.PIXEL_PACK_BUFFER, slot.pbo);
+      gl.getBufferSubData(gl.PIXEL_PACK_BUFFER, 0, out);
+    } finally {
+      gl.bindBuffer(gl.PIXEL_PACK_BUFFER, prevPackBuf);
+    }
     return { meta: slot.meta, data: out };
   }
 
@@ -629,11 +642,25 @@ export class GpuYuv420Converter {
       reuseBuffer = null; // the buffer now belongs to `completed.data`
     }
     const pbo = this.pbos[this.nextPbo];
+    const prevNextPbo = this.nextPbo;
     this.nextPbo = (this.nextPbo + 1) % this.pboCount;
-    this._renderSourceToPbo(sourceCanvas, pbo);
-    const sync = this.gl.fenceSync(this.gl.SYNC_GPU_COMMANDS_COMPLETE, 0);
-    this.gl.flush();
-    this.pending.push({ pbo, sync, meta });
+    let sync = null;
+    let handedOff = false;
+    try {
+      this._renderSourceToPbo(sourceCanvas, pbo);
+      sync = this.gl.fenceSync(this.gl.SYNC_GPU_COMMANDS_COMPLETE, 0);
+      this.gl.flush();
+      this.pending.push({ pbo, sync, meta });
+      handedOff = true;
+    } catch (err) {
+      if (!handedOff) {
+        this.nextPbo = prevNextPbo;
+        if (sync) {
+          try { this.gl.deleteSync(sync); } catch { /* ignore GL teardown */ }
+        }
+      }
+      throw err;
+    }
     if (completed === null && this.pending.length >= this.pboCount) {
       // Ring just filled: the oldest slot is exactly the one `nextPbo` needs next call, so reading and
       // shifting it here frees it before the next enqueue.
@@ -676,9 +703,15 @@ export class GpuYuv420Converter {
       reuseBuffer instanceof Uint8Array && reuseBuffer.byteLength === this.i420Size
         ? reuseBuffer
         : new Uint8Array(this.i420Size);
-    gl.bindBuffer(gl.PIXEL_PACK_BUFFER, pbo);
-    gl.getBufferSubData(gl.PIXEL_PACK_BUFFER, 0, out);
-    gl.bindBuffer(gl.PIXEL_PACK_BUFFER, null);
+    const prevPackBuf = typeof gl.getParameter === "function" && gl.PIXEL_PACK_BUFFER_BINDING !== undefined
+      ? gl.getParameter(gl.PIXEL_PACK_BUFFER_BINDING)
+      : null;
+    try {
+      gl.bindBuffer(gl.PIXEL_PACK_BUFFER, pbo);
+      gl.getBufferSubData(gl.PIXEL_PACK_BUFFER, 0, out);
+    } finally {
+      gl.bindBuffer(gl.PIXEL_PACK_BUFFER, prevPackBuf);
+    }
     return out;
   }
 
