@@ -1,0 +1,103 @@
+name: ci
+
+# PR / push test gate on main. Public test jobs: read-only contents permission and no private credentials.
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  js-and-host-tests:
+    name: js and host tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+
+      # package-lock.json is committed at the repository root and covers the `host` npm workspace as well.
+      - name: Install dependencies
+        run: npm ci --no-audit --no-fund
+
+      # rustExport.test.mjs asserts that the release NAPI addon and CLI binary exist, so a fresh checkout must
+      # build them before `npm run test:host`. Toolchain 1.98 matches workspace rust-version = "1.98".
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: '1.98'
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: native/ournotes-export-rs
+
+      - name: Build Rust exporter (NAPI addon and CLI)
+        run: npm run build:rust
+
+      # Playwright 1.63.0 matches Dockerfile's mcr.microsoft.com/playwright:v1.63.0-noble base image. The package
+      # itself is not a project dependency, so `npx --yes playwright@1.63.0` installs only the browser into the
+      # runner's ~/.cache/ms-playwright cache (with its apt shared-library dependencies via --with-deps).
+      # chrome.js findBrowser() reads process.env.CHROME_PATH as its default argument; unlike OURNOTES_CHROME
+      # (consumed by host/config.js into cfg.render.chrome and asserted by config unit tests), CHROME_PATH never
+      # changes loadConfig() defaults while covering every Browser / BrowserPool / findBrowser call site.
+      - name: Install Chromium and ffmpeg
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg
+          npx --yes playwright@1.63.0 install --with-deps chromium
+          CHROME_BIN="$(find "$HOME/.cache/ms-playwright" -type f \( -path '*/chrome-linux/chrome' -o -path '*/chrome-linux64/chrome' \) | sort | head -n 1)"
+          if [ -z "$CHROME_BIN" ]; then
+            echo "Chromium executable not found under $HOME/.cache/ms-playwright" >&2
+            exit 1
+          fi
+          echo "CHROME_PATH=$CHROME_BIN" >> "$GITHUB_ENV"
+
+      - name: Unit tests
+        run: npm test
+
+      - name: Host tests
+        run: npm run test:host
+
+      - name: Story script tests
+        run: npm run test:stories
+
+      - name: Lint
+        run: npm run lint
+
+  rust-tests:
+    name: rust tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      # ournotes-encode pipe.rs tests spawn `node` for their fake ffmpeg wrapper. setup-node keeps Node >= 22 on
+      # PATH without requiring npm install (this job runs pure cargo tests, zero npm dependencies).
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      # dtolnay/rust-toolchain@stable is the action ref; the toolchain input pins compiler 1.98 to the workspace
+      # rust-version = "1.98" rather than floating `toolchain: stable` so CI matches the declared MSRV.
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: '1.98'
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: native/ournotes-export-rs
+
+      # Direct cargo invocation covers every crate in native/ournotes-export-rs/Cargo.toml members
+      # (ournotes-audio duck/lipsync/mix golden vectors, ournotes-bridge, ournotes-encode pipe tests, etc.).
+      # Equivalent to `npm run test:rust` (build.mjs --test -> cargo test --workspace), verified locally both ways.
+      - name: Rust workspace tests
+        run: cargo test --manifest-path native/ournotes-export-rs/Cargo.toml --workspace
