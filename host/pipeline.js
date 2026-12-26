@@ -21,6 +21,23 @@ export class PipelineError extends Error {
   }
 }
 
+// Shared truncation summary from a browser page render report: reports both site-format and product paths use this
+// so callers get explicit `truncatedByMaxFrames` + `maxDurationSec` instead of a silent maxDurationSec stop.
+export const summarizeRenderTruncation = (report = {}, fallbackMaxDurationSec = 600) => {
+  const reportMax = Number(report?.maxDurationSec);
+  const fallbackMax = Number(fallbackMaxDurationSec);
+  const maxDurationSec = Number.isFinite(reportMax) && reportMax > 0
+    ? reportMax
+    : (Number.isFinite(fallbackMax) && fallbackMax > 0 ? fallbackMax : 600);
+  // Strict boolean checks so minimal mock reports omitting `ended` are not treated as truncated by accident.
+  const truncatedByMaxFrames = report?.truncatedByMaxFrames === true || report?.ended === false;
+  const message = truncatedByMaxFrames
+    ? `render stopped at video.maxDurationSec (${maxDurationSec}s) limit before the story ended; ` +
+      `output video was truncated (frames=${report?.frames ?? "unknown"}, maxFrames=${report?.maxFrames ?? report?.frames ?? "unknown"})`
+    : null;
+  return { truncatedByMaxFrames, maxDurationSec, message };
+};
+
 const parseJsonArg = (v) => {
   if (typeof v !== "string") return v;
   try { return JSON.parse(v); } catch { throw new PipelineError("script is not valid JSON", { status: 400, code: "bad_request" }); }
@@ -346,11 +363,16 @@ export class Pipeline {
         jobId, signal, warm, lipSyncTracks: lipSyncTracksBySoundId(lipSyncTracks, BASE_SOUND_ID),
         onProgress: (phase, p, message) => progress(phase, 0.6 + p * 0.38, message),
       });
-      if (!render.report.ended) this.logger.warn?.("the render stopped at video.maxDurationSec before the story ended");
+      const trunc = summarizeRenderTruncation(render.report, this.config.video?.maxDurationSec);
+      if (trunc.truncatedByMaxFrames) {
+        this.logger.warn?.(trunc.message);
+        warnings.push(trunc.message);
+      }
       progress("writing_output", 0.99, "写入剧本与结果");
       const storyFile = path.join(this.config.paths.output, `${jobId}.story.json`);
       fs.writeFileSync(storyFile, JSON.stringify({
         format: script.format, script: doc, warnings, tts: ttsResult,
+        truncatedByMaxFrames: trunc.truncatedByMaxFrames, maxDurationSec: trunc.maxDurationSec,
         site: { dir: siteDir, manifest: built.manifestPath, advId, language: built.language },
       }, null, 2));
       const stat = fs.statSync(render.output);
@@ -360,6 +382,8 @@ export class Pipeline {
         storyPath: storyFile,
         fileSize: stat.size,
         duration: Math.round(render.duration * 1000) / 1000,
+        truncatedByMaxFrames: trunc.truncatedByMaxFrames,
+        maxDurationSec: trunc.maxDurationSec,
         frameCount: render.report.frames,
         downloadUrl: `/api/v1/download/${path.basename(render.output)}`,
         storyDownloadUrl: `/api/v1/download/${path.basename(storyFile)}`,
@@ -471,13 +495,18 @@ export class Pipeline {
         jobId, signal, warm, lipSyncTracks: lipSyncTracksBySoundId(lipSyncTracks, BASE_SOUND_ID),
         onProgress: (phase, p, message) => progress(phase, 0.6 + p * 0.38, message),
       });
-      if (!render.report.ended) this.logger.warn?.("the render stopped at video.maxDurationSec before the story ended");
+      const trunc = summarizeRenderTruncation(render.report, this.config.video?.maxDurationSec);
+      if (trunc.truncatedByMaxFrames) {
+        this.logger.warn?.(trunc.message);
+        warnings.push(trunc.message);
+      }
       progress("writing_output", 0.99, "写入剧本与结果");
       const storyFile = path.join(this.config.paths.output, `${jobId}.story.json`);
       fs.writeFileSync(storyFile, JSON.stringify({
         // the raw script document, so the file can be sent back to /api/v1/render unchanged
         format: script.format, script: doc, warnings,
         tts: ttsResult,
+        truncatedByMaxFrames: trunc.truncatedByMaxFrames, maxDurationSec: trunc.maxDurationSec,
         ...(diagnostics ? { diagnostics } : {}),
       }, null, 2));
       const stat = fs.statSync(render.output);
@@ -487,6 +516,8 @@ export class Pipeline {
         storyPath: storyFile,
         fileSize: stat.size,
         duration: Math.round(render.duration * 1000) / 1000,
+        truncatedByMaxFrames: trunc.truncatedByMaxFrames,
+        maxDurationSec: trunc.maxDurationSec,
         frameCount: render.report.frames,
         downloadUrl: `/api/v1/download/${path.basename(render.output)}`,
         storyDownloadUrl: `/api/v1/download/${path.basename(storyFile)}`,

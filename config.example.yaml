@@ -323,7 +323,7 @@ video:
                              # webcodecs 跳过上述预筛与测速上限但仍要求 prefer-hardware 可用；pipe 不启用 WebCodecs。
                              # 未命中或初始化失败按 Rust WS 原始帧管道 -> HTTP raw 管道 -> JPEG 管道回退（旧日志仍写 image2pipe）
   audioBitrate: 192k
-  maxDurationSec: 600        # 单条视频最大游戏时长
+  maxDurationSec: 600        # 单条视频最大游戏时长（秒，自动夹在 1..3600；成片提前达到帧数上限截断时结果带 truncatedByMaxFrames: true）
   audioSampleRate: 48000      # 混音 WAV 采样率（默认 48000，最小 8000；影响最终混音重建采样率）
   watermark: ""              # 可选文字水印（设置水印会禁用 WebCodecs、Rust WS raw pipe 与 HTTP raw pipe，走普通 JPEG 帧管道）
   ffmpegPath: ""             # 留空用 ffmpeg-static；也可设 env OURNOTES_FFMPEG

@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import { test } from "node:test";
-import { ROOT, loadConfig, publicConfig, requireSite } from "../config.js";
+import { ROOT, MAX_DURATION_SEC_LIMIT, loadConfig, publicConfig, requireSite } from "../config.js";
 import { tmpDir } from "./helpers.mjs";
 
 const withEnv = async (vars, fn) => {
@@ -130,6 +130,24 @@ test("invalid numbers and collections are clamped", () => {
   assert.equal(cfg.queue.maxSize, 1);
   assert.deepEqual(cfg.server.corsOrigins, []);
   assert.equal(cfg.server.cors, false);
+});
+
+test("video.maxDurationSec is clamped to 1..3600 seconds and defaults cleanly on non-finite values", () => {
+  const dir = tmpDir();
+  const loadWith = (line) => {
+    const file = path.join(dir, `cfg-${line.replace(/[^a-z0-9]/gi, "_")}.yaml`);
+    fs.writeFileSync(file, `video: { maxDurationSec: ${line} }\n`);
+    return loadConfig({ file }).video.maxDurationSec;
+  };
+  assert.equal(MAX_DURATION_SEC_LIMIT, 3600);
+  assert.equal(loadWith("1e9"), 3600);
+  assert.equal(loadWith("7200"), 3600);
+  assert.equal(loadWith("0"), 1);
+  assert.equal(loadWith("-5"), 1);
+  assert.equal(loadWith("120"), 120);
+  assert.equal(loadWith('"Infinity"'), 600);
+  assert.equal(loadWith('"not-a-number"'), 600);
+  assert.equal(loadConfig({ file: path.join(dir, "missing-defaults.yaml") }).video.maxDurationSec, 600);
 });
 
 test("story.maxLines below two or non-integer is reported instead of being adjusted", () => {

@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import { test } from "node:test";
-import { Pipeline } from "../pipeline.js";
+import { Pipeline, summarizeRenderTruncation } from "../pipeline.js";
 import { VoiceBook } from "../tts/tts.js";
 import { quietLogger, sineWav, tmpDir } from "./helpers.mjs";
 
@@ -70,6 +70,53 @@ test("a supplied script is compiled, rendered and recorded", async () => {
   assert.ok(captured.manifest);
   assert.ok(captured.files instanceof Map);
   assert.equal(captured.language, "zh-Hans");
+});
+
+test("pipeline exposes truncatedByMaxFrames + maxDurationSec and records truncation warning when render hits maxFrames", async () => {
+  assert.equal(typeof summarizeRenderTruncation, "function");
+  const okInfo = summarizeRenderTruncation({ frames: 10, ended: true, truncatedByMaxFrames: false, maxDurationSec: 2 }, 600);
+  assert.deepEqual(okInfo, { truncatedByMaxFrames: false, maxDurationSec: 2, message: null });
+  const stubInfo = summarizeRenderTruncation({ frames: 90, seconds: 1 }, 600);
+  assert.equal(stubInfo.truncatedByMaxFrames, false, "mock report without ended flag is not treated as truncated");
+  const hitInfo = summarizeRenderTruncation({ frames: 30, ended: false, maxFrames: 30, maxDurationSec: 1 }, 600);
+  assert.equal(hitInfo.truncatedByMaxFrames, true);
+  assert.match(hitInfo.message, /maxDurationSec|truncated/);
+
+  const output = tmpDir();
+  const warns = [];
+  const logger = { ...quietLogger(), warn: (...a) => warns.push(a.join(" ")) };
+  const mkPipeline = (report) => new Pipeline({
+    config: { ...configFor(output), video: { width: 640, height: 360, maxDurationSec: 1 } },
+    catalog: stubCatalog(), llm: null, tts: null,
+    renderer: {
+      async render() {
+        const file = path.join(output, `trunc-${Math.random().toString(36).slice(2)}.mp4`);
+        fs.writeFileSync(file, "video");
+        return { output: file, report, duration: 1, audio: null, pageErrors: [] };
+      },
+    },
+    logger,
+  });
+
+  const hitRes = await mkPipeline({ frames: 30, ended: false, truncatedByMaxFrames: true, maxFrames: 30, maxDurationSec: 1, seconds: 0.2 })
+    .run({ script: SCRIPT }, { signal: null, jobId: "trunc-hit", progress: () => {} });
+  assert.equal(hitRes.success, true);
+  assert.equal(hitRes.truncatedByMaxFrames, true);
+  assert.equal(hitRes.maxDurationSec, 1);
+  assert.equal(hitRes.frameCount, 30);
+  assert.ok(hitRes.warnings.some((w) => typeof w === "string" && w.includes("truncated")), "truncation warning added to result.warnings");
+  assert.ok(warns.some((w) => w.includes("maxDurationSec")), "logger.warn emitted on truncation");
+  const hitSaved = JSON.parse(fs.readFileSync(hitRes.storyPath, "utf8"));
+  assert.equal(hitSaved.truncatedByMaxFrames, true);
+  assert.equal(hitSaved.maxDurationSec, 1);
+
+  warns.length = 0;
+  const cleanRes = await mkPipeline({ frames: 30, ended: true, truncatedByMaxFrames: false, maxFrames: 30, maxDurationSec: 1, seconds: 0.2 })
+    .run({ script: SCRIPT }, { signal: null, jobId: "trunc-clean", progress: () => {} });
+  assert.equal(cleanRes.truncatedByMaxFrames, false);
+  assert.equal(cleanRes.maxDurationSec, 1);
+  assert.equal(cleanRes.warnings.some((w) => typeof w === "string" && w.includes("output video was truncated")), false);
+  assert.equal(warns.length, 0);
 });
 
 test("TTS voices become a sound product and VoiceIDs before rendering", async () => {

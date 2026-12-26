@@ -1018,6 +1018,7 @@ const runSmoke = async (job) => {
   }
   await capture.finish();
   return { frames: count, fps, width, height, ended: true, storySeconds: count / fps, events: [], cues: {}, lines: [],
+           maxDurationSec: Math.round((count / fps) * 1000) / 1000, truncatedByMaxFrames: false,
            captureMode: capture.mode, seconds: Math.round((performance.now() - t0) / 100) / 10 };
 };
 
@@ -1073,7 +1074,8 @@ export const run = async (job, warmState = null) => {
   const fps = Math.max(1, Math.min(30, Math.round(job.fps || 30)));
   const stepPerFrame = 30 % fps === 0 ? 30 / fps : 1;
   const outFps = 30 % fps === 0 ? fps : 30;
-  const maxFrames = Math.max(1, Math.round((job.maxDurationSec || 600) * outFps));
+  const maxDurationSec = Number.isFinite(Number(job.maxDurationSec)) && Number(job.maxDurationSec) > 0 ? Number(job.maxDurationSec) : 600;
+  const maxFrames = Math.max(1, Math.round(maxDurationSec * outFps));
   const settle = Math.max(0, Math.round(job.settleFrames || 0));
 
   console.log(`job ${job.jobId}: loading ${job.manifest}`);
@@ -1306,6 +1308,7 @@ export const run = async (job, warmState = null) => {
   const seconds = Math.round((performance.now() - t0) / 100) / 10;
   console.log(`job ${job.jobId}: ${frames} frames, ${ended ? "ended" : "stopped at the limit"}, ${events.length} audio events`);
   return { frames, fps: outFps, width, height, ended, storySeconds: Math.round(storySeconds * 1000) / 1000,
+           maxFrames, maxDurationSec, truncatedByMaxFrames: !ended && frames >= maxFrames,
            videoStart: Math.round(start * 1000) / 1000, events, cues, lines, timeline,
            captureMode: capture.mode, gpuYuv: !!capture.gpuYuv, videoCodec: capture.videoCodec || videoCodec,
            seconds };

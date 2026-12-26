@@ -147,6 +147,9 @@ const num = (v, fallback) => {
   return Number.isFinite(n) ? n : fallback;
 };
 
+// Upper guard for video.maxDurationSec (1 hour default ceiling) so runaway config cannot schedule 1e9 frames.
+export const MAX_DURATION_SEC_LIMIT = 3600;
+
 const env = (...names) => {
   for (const n of names) if (process.env[n] !== undefined) return process.env[n];
   return undefined;
@@ -642,7 +645,7 @@ export const loadConfig = ({ file = undefined, logger = console, platform = proc
   } else {
     cfg.video.captureMode = captureMode;
   }
-  cfg.video.maxDurationSec = Math.max(1, num(cfg.video.maxDurationSec, 600));
+  cfg.video.maxDurationSec = Math.min(MAX_DURATION_SEC_LIMIT, Math.max(1, num(cfg.video.maxDurationSec, 600)));
   cfg.video.audioSampleRate = Math.max(8000, Math.round(num(cfg.video.audioSampleRate, 48000)));
   cfg.llm.concurrency = Math.max(1, Math.min(16, Math.round(num(cfg.llm.concurrency, 2))));
   cfg.render.taskTimeoutMs = Math.max(1000, num(cfg.render.taskTimeoutMs, 1800000));
