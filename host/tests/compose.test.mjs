@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import path from "node:path";
 import { test } from "node:test";
 import { composeWithVoices } from "../render/compile.js";
+import { computeVoiceLipSyncTracks } from "../render/lipSyncTracks.js";
 import { StoryCatalog } from "../story/catalog.js";
 import { VoiceBook, synthesizeStory } from "../tts/tts.js";
 import { parseScript } from "../../scripts/lib/story-author/script.js";
@@ -143,6 +144,52 @@ test("composeWithVoices leaves thought and ignoreLipSync beats without VoiceIDs 
     assert.equal(byTextId(id).VoiceIDs, undefined, `${id} has no VoiceIDs`);
     assert.notEqual(byTextId(id).Parameter1, "airlipsync_voice", `${id} has no forced airlipsync_voice`);
   }
+});
+
+test("composeWithVoices omits airlipsync_voice for voiced rows with precomputed tracks, keeps opt-in and fallback", async () => {
+  const dir = tmpDir("ournotes-compose-liptrack-");
+  const wav = path.join(dir, "spoken.wav");
+  sineWav(wav, { seconds: 1.5, sampleRate: 48000 });
+  const voices = new Map([
+    [1, { file: wav, sampleRate: 48000, samples: 72000, channels: 1, cueName: "tts_line_1" }],
+    [3, { file: wav, sampleRate: 48000, samples: 72000, channels: 1, cueName: "tts_line_3" }],
+  ]);
+  // Only beat 1 gets a precomputed track (computed with real Rust computeLipSync via computeVoiceLipSyncTracks).
+  const tracks = await computeVoiceLipSyncTracks(new Map([[1, voices.get(1)]]));
+  assert.equal(tracks.size, 1);
+  const rawScript = {
+    format: "ournotes.story-script/1", base: "stories/9.json", language: "en", title: "T",
+    cast: { a: { model: "m_a", name: "Ann" } },
+    beats: [
+      { scene: "garden", positions: { a: "center" } },
+      { say: "a", text: "Tracked spoken line." },
+      { say: "a", text: "(thought stays silent)", thought: true },
+      { say: "a", text: "Untracked spoken line." },
+    ],
+  };
+  const findTalks = (r) => Object.fromEntries(r.compiled.episode.commands.filter((c) => c.cmd === "Talk")
+    .map((c) => [c.AdvTextID, c]));
+
+  const result = await composeWithVoices({
+    catalog: makeCatalog(), script: rawScript, voices, language: "en", font: "sans-serif", lipSyncTracks: tracks,
+  });
+  assert.deepEqual(result.errors, undefined);
+  const talks = findTalks(result);
+  assert.deepEqual(talks.custom_line_1.VoiceIDs, [900001]);
+  assert.equal(talks.custom_line_1.Parameter1, undefined, "tracked voiced line has no forced airlipsync_voice");
+  assert.notEqual(talks.custom_line_1.Parameter1, "airlipsync_voice");
+  assert.equal(talks.custom_line_2.IgnoreLipSync, 1);
+  assert.equal(talks.custom_line_2.VoiceIDs, undefined);
+  assert.notEqual(talks.custom_line_2.Parameter1, "airlipsync_voice");
+  assert.equal(talks.custom_line_3.Parameter1, "airlipsync_voice", "voiced row without track keeps pseudo fallback");
+
+  const forced = await composeWithVoices({
+    catalog: makeCatalog(), script: rawScript, voices, language: "en", font: "sans-serif",
+    lipSyncTracks: tracks, forceAirLipSync: true,
+  });
+  const forcedTalks = findTalks(forced);
+  assert.equal(forcedTalks.custom_line_1.Parameter1, "airlipsync_voice", "explicit forceAirLipSync opt-in still works");
+  assert.notEqual(forcedTalks.custom_line_2.Parameter1, "airlipsync_voice", "IgnoreLipSync never forced even on opt-in");
 });
 
 test("composeWithVoices without voices leaves the story untouched", async () => {

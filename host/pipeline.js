@@ -7,7 +7,8 @@ import { generateScript, prepareScript } from "./ai/storyWriter.js";
 import { ROOT } from "./config.js";
 import { createCanonRetriever } from "./rag/retriever.js";
 import { synthesizeStory, speakingLines } from "./tts/tts.js";
-import { composeWithVoices } from "./render/compile.js";
+import { composeWithVoices, BASE_SOUND_ID } from "./render/compile.js";
+import { computeVoiceLipSyncTracks, lipSyncTracksBySoundId } from "./render/lipSyncTracks.js";
 import { buildSiteStory } from "./tools/site-story.mjs";
 
 export class PipelineError extends Error {
@@ -142,6 +143,16 @@ export class Pipeline {
     } catch (e) {
       this.logger.debug?.(`render warm skipped (${e.message})`);
       return null;
+    }
+  }
+
+  async _precomputeLipSyncTracks(voices, signal) {
+    try {
+      return await computeVoiceLipSyncTracks(voices, { signal, logger: this.logger });
+    } catch (e) {
+      if (signal?.aborted) throw signal.reason || e;
+      this.logger?.warn?.(`lip-sync precompute skipped (${e.message}); falling back to timed lip sync`);
+      return new Map();
     }
   }
 
@@ -288,6 +299,7 @@ export class Pipeline {
         prepAbort.cleanup();
       }
       const { voices, ttsResult, linesCount } = synthOut;
+      const lipSyncTracks = await this._precomputeLipSyncTracks(voices, signal);
 
       progress("compiling", 0.57, "把剧本编译到站点");
       let advId = 0;
@@ -331,7 +343,7 @@ export class Pipeline {
       const render = await this.renderer.render({
         story: { manifest: built.manifest, manifestPath: built.manifestPath, files: new Map(),
                  language: built.language, siteEngine: true, site: siteDir },
-        jobId, signal, warm,
+        jobId, signal, warm, lipSyncTracks: lipSyncTracksBySoundId(lipSyncTracks, BASE_SOUND_ID),
         onProgress: (phase, p, message) => progress(phase, 0.6 + p * 0.38, message),
       });
       if (!render.report.ended) this.logger.warn?.("the render stopped at video.maxDurationSec before the story ended");
@@ -445,7 +457,9 @@ export class Pipeline {
       const language = script.language || siteCatalog.language;
       const family = fontFamily(script.font, language);
       // compose from the raw document: the parsed view keeps cast as an array, while the format has a cast object
-      const composed = await composeWithVoices({ catalog: this.catalog, script: doc, voices, language, font: family });
+      const lipSyncTracks = await this._precomputeLipSyncTracks(voices, signal);
+      const composed = await composeWithVoices({ catalog: this.catalog, script: doc, voices, language, font: family,
+                                                 lipSyncTracks });
       if (composed.errors?.length)
         throw new PipelineError("the story could not be compiled", { status: 400, code: "invalid_script", details: composed.errors });
       warnings = [...warnings, ...(composed.warnings || [])];
@@ -454,7 +468,7 @@ export class Pipeline {
 
       const render = await this.renderer.render({
         story: { manifest: composed.manifest, manifestPath, files: composed.assets, language: composed.language, script },
-        jobId, signal, warm,
+        jobId, signal, warm, lipSyncTracks: lipSyncTracksBySoundId(lipSyncTracks, BASE_SOUND_ID),
         onProgress: (phase, p, message) => progress(phase, 0.6 + p * 0.38, message),
       });
       if (!render.report.ended) this.logger.warn?.("the render stopped at video.maxDurationSec before the story ended");

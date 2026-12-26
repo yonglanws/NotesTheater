@@ -221,6 +221,7 @@ const siteCueResolver = (store) => {
 class SiteRecordingAudio extends RecordingAudio {
   constructor(resolve, loop, opts) {
     super(resolve, loop, opts);
+    this.lipSyncTracks = opts?.lipSyncTracks || null;
     this._ctx = null;
     this._decoded = new Map();
     this._decodeAll = null;
@@ -267,19 +268,26 @@ class SiteRecordingAudio extends RecordingAudio {
   // The cue's channel-0 samples output up to the current virtual loop time. `info` is the play record SilentAudio
   // made; MotionSync pulls once per frame, so each pull is that frame's slice.
   pcmSource(info) {
-    const dec = this._decoded.get(String(info.soundId));
-    if (!dec) return { sampleRate: 48000, hasPcm: false, pull: () => new Float32Array(0) };
-    const sr = dec.sampleRate;
+    const track = this.lipSyncTracks ? this.lipSyncTracks[String(info.soundId)] || null : null;
     const startSec = Math.max(0, Number(info.startSec) || 0);
     const speed = Number(info.speed) > 0 ? Number(info.speed) : 1;
+    // Same virtual clock (this.loop.time - info.t0) and playback position formula as PCM slicing below.
+    const atSec = () => startSec + Math.max(0, this.loop.time - info.t0) * speed;
+    const trackProps = track ? { lipSyncTrack: track, trackTimeSec: atSec } : {};
+    const dec = this._decoded.get(String(info.soundId));
+    if (!dec) {
+      return { sampleRate: 48000, hasPcm: false, pull: () => new Float32Array(0), ...trackProps };
+    }
+    const sr = dec.sampleRate;
     let last = Math.min(dec.data.length, Math.round(startSec * sr));
     const at = () => {
-      const sec = startSec + Math.max(0, this.loop.time - info.t0) * speed;
+      const sec = atSec();
       return Math.min(dec.data.length, Math.round(sec * sr));
     };
     return {
       sampleRate: sr,
       hasPcm: true,
+      ...trackProps,
       pull: () => {
         const cur = at();
         const out = cur > last ? dec.data.subarray(last, cur) : new Float32Array(0);
@@ -287,7 +295,7 @@ class SiteRecordingAudio extends RecordingAudio {
         return out;
       },
       latest: (n) => {
-        const rawCur = Math.round((startSec + Math.max(0, this.loop.time - info.t0) * speed) * sr);
+        const rawCur = Math.round(atSec() * sr);
         const to = Math.min(dec.data.length, rawCur);
         const from = Math.max(0, rawCur - Math.max(0, Math.round(n) || 0));
         return to > from ? dec.data.subarray(from, to) : new Float32Array(0);
@@ -1100,7 +1108,9 @@ export const run = async (job, warmState = null) => {
     uiFactory = (gl, loop) => fixture.makeFixtureUI(gl, loop);
   }
   const audioFactory = siteEngine
-    ? (resolve, loop, { assets }) => new SiteRecordingAudio(siteResolve, loop, { assets, sounds: true })
+    ? (resolve, loop, { assets }) => new SiteRecordingAudio(siteResolve, loop, {
+      assets, sounds: true, lipSyncTracks: job.lipSyncTracks || null,
+    })
     : (resolve, loop, { assets }) => new RecordingAudio(resolve, loop, { assets, sounds: true });
   const Session = engine ? engine.session.StorySession : StorySession;
   let sessionRef = null;
@@ -1213,6 +1223,7 @@ export const run = async (job, warmState = null) => {
                                 speaker: e.speaker, text: e.text }),
   });
   sessionRef = s;
+  if (!siteEngine && s.core?.session) s.core.session.lipSyncTracks = job.lipSyncTracks || null;
   sitePatchSession = applyRenderSessionPatches(s, {
     siteEngine,
     getTalkLength: () => currentTalkLength,

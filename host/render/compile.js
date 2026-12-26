@@ -6,7 +6,7 @@ import fs from "node:fs";
 
 const TTS_SHEET = "ournotes_tts";
 const TTS_SHEET_ID = 900001;
-const BASE_SOUND_ID = 900000;
+export const BASE_SOUND_ID = 900000;
 
 const sha256 = (b) => crypto.createHash("sha256").update(b).digest("hex");
 
@@ -44,7 +44,9 @@ export const buildTtsProduct = (voices) => {
 };
 
 // injects the voices into compiled.episode / compiled.story; returns the TTS product description
-export const injectVoices = ({ compiled, voices, product = null }) => {
+// Pseudo-lip (`airlipsync_voice`) is used only on explicit forceAirLipSync opt-in or when a voiced line has no
+// precomputed lip-sync track; rows with IgnoreLipSync never get it.
+export const injectVoices = ({ compiled, voices, product = null, lipSyncTracks = null, forceAirLipSync = false }) => {
   if (!voices || !voices.size) return null;
   const built = product || buildTtsProduct(voices);
   const p = built;
@@ -61,7 +63,8 @@ export const injectVoices = ({ compiled, voices, product = null }) => {
     const row = compiled.episode.commands.find((c) => c.cmd === "Talk" && c.AdvTextID === `custom_line_${beat}`);
     if (!row) continue;
     row.VoiceIDs = [soundId];
-    if (row.TargetName && !row.IgnoreLipSync) {
+    const hasTrack = !!(lipSyncTracks && typeof lipSyncTracks.get === "function" && lipSyncTracks.get(beat));
+    if (row.TargetName && !row.IgnoreLipSync && (forceAirLipSync || !hasTrack)) {
       // host extension: play the TTS voice and keep the game's timed air lip sync on the typed line
       row.Parameter1 = "airlipsync_voice";
       row.Parameter2 = "1";
@@ -71,7 +74,8 @@ export const injectVoices = ({ compiled, voices, product = null }) => {
 };
 
 // Compose `script` over the catalog's base with TTS voices. -> {manifest, assets, compiled, product, language, warnings}
-export const composeWithVoices = async ({ catalog, script, voices, language, font, root = "../" }) => {
+export const composeWithVoices = async ({ catalog, script, voices, language, font, root = "../",
+                                          lipSyncTracks = null, forceAirLipSync = false }) => {
   if (!voices || !voices.size) {
     return catalog.compose(script, { language, family: font, extraFiles: new Map(), root });
   }
@@ -79,7 +83,7 @@ export const composeWithVoices = async ({ catalog, script, voices, language, fon
   const product = buildTtsProduct(voices);
   const result = await catalog.compose(script, {
     language, family: font, extraFiles: new Map(), extraEpisode: (compiled) => {
-      injectVoices({ compiled, voices, product });
+      injectVoices({ compiled, voices, product, lipSyncTracks, forceAirLipSync });
     }, root,
   });
   if (result.errors) return result;

@@ -5,6 +5,7 @@ import { delayWithPauseSpeedAdjustment } from "./misc.js";
 import { beginVoicePlaybackScope } from "./voice.js";
 import { LookTarget } from "./character.js";
 import { CriLipsAnalyzer, CriLipsData } from "../../live2d/crilips/index.js";
+import { createPrecomputedLipAnalyzer } from "../../live2d/precomputed-lipsync.js";
 
 // Talk and Location, with the Talk command's voice routing and lip sync (AdvTalkVoicePlaybackHelper) and its
 // auto-advance timing (AdvTextCommandHelper.WaitAutoPlayText).
@@ -72,6 +73,20 @@ const lipsData = new WeakMap();                                         // story
 const lipsAnalyzers = new WeakMap();                                    // voice info -> CriLipsAnalyzer
 const lipsAnalyzerFor = (p, info, src) => {
   const ctx = p.ctx;
+  // Host-injected 60 Hz precomputed envelope (keyed by VoiceID/soundId on session). MotionSync already won in
+  // startVoiceLipSync before this helper is called; IgnoreLipSync returned before calling us too.
+  const track = p.session?.lipSyncTracks && info ? p.session.lipSyncTracks[String(info.soundId)] : null;
+  if (track) {
+    const loop = ctx.loop;
+    return createPrecomputedLipAnalyzer(track, () => {
+      const infoSpeed = Number(info.speed);
+      const speed = Number.isFinite(infoSpeed) && infoSpeed > 0
+        ? infoSpeed
+        : (typeof p.speedRate === "function" ? p.speedRate() : 1);
+      const startSec = Number(info.startSec) || 0;
+      return startSec + Math.max(0, loop.time - (Number(info.t0) || 0)) * speed;
+    });
+  }
   let data = lipsData.get(ctx);
   if (data === undefined) {
     const d = ctx.data?.crilips;

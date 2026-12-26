@@ -580,7 +580,7 @@ llm:
       2. 打包器判断“缺失”只看 `!item?.transition`，不检查 `item.transition._texture.texture` 对应的贴图是否进了 `nextTextures`——若缺贴图 metadata，不会触发回退，运行时仍抛 `UIError: <addr>: rule texture not in the data`；
       3. 回退假定基础 `ui.json` 的 `transitions` 里一定有 `_defaultTransitionAssetAddress`（打包器不额外校验它），若基础 UI 也缺默认地址则仍会报 `transition ... not in the data`；
       4. 云端物化层 `materializeSiteStoryAssets` 拉 donor 时，只有 `donorIds.size === 0` 才会在队列末尾做全量 `stories.json` 索引扫描（`scanIndex`），若 donor 找到了但这些 donor 集里恰好没有你要的转场，缺失项会留在 `missing` 里（而 `materializeSiteStoryAssets` 仍返回 `ok: true`），随后交给上述打包回退处理。非转场类资源（如 `Frame` 遮罩）缺失时**没有**这种回退（`Frame` 运行时找不到资产照样抛错）。
-- **产品站点**（`nnnotes.product/1`）：`paths.site` 指向本地 nnnotes 产品站点时 `siteEngine: false`，运行本仓库 `src/story/` 引擎，走 `Site.compose` 编译进底本 `story.json`/`episode.json`，TTS 会生成语音并注入 `VoiceIDs`，并用 `airlipsync_voice` 驱动按句长的 air lip sync（不用 MotionSync）。
+- **产品站点**（`nnnotes.product/1`）：`paths.site` 指向本地 nnnotes 产品站点时 `siteEngine: false`，运行本仓库 `src/story/` 引擎，走 `Site.compose` 编译进底本 `story.json`/`episode.json`，TTS 会生成语音并注入 `VoiceIDs`；口型按 **MotionSync > Rust 预计算 60 Hz 包络 > 文本定时伪口型（`airlipsync_voice`）** 优先级驱动（有预计算包络时不再默认强写 `airlipsync_voice`，`IgnoreLipSync`/`thought` 行始终闭嘴）。
 
 ```sh
 # 列出站点（含合并后的云端目录）可用的舞台、BGM、音效（sounds）、遮罩、滤镜、转场、模型、动作、表情

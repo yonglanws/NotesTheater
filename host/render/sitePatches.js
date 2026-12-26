@@ -1,4 +1,5 @@
 import { collectDiscreteLayerParams, fadeCharacterMotion } from "../../src/live2d/motion.js";
+import { createPrecomputedLipAnalyzer } from "../../src/live2d/precomputed-lipsync.js";
 
 export const iterValues = (collection) => {
   if (!collection) return [];
@@ -9,18 +10,25 @@ export const iterValues = (collection) => {
   return [];
 };
 
-export const makePcmRmsAnalyzer = (src) => ({
-  isAvailable: true,
-  getOpenInfo() {
-    const sr = src.sampleRate || 48000;
-    const buf = src.latest(Math.max(1, Math.round(sr * 0.04)));
-    if (!buf || !buf.length) return { openY: 0 };
-    let sum = 0;
-    for (let i = 0; i < buf.length; i++) sum += buf[i] * buf[i];
-    const rms = Math.sqrt(sum / buf.length);
-    return { openY: rms > 0.004 ? Math.min(1, rms * 4) : 0 };
-  },
-});
+export const makePcmRmsAnalyzer = (src) => {
+  // Prefer the host's precomputed 60 Hz envelope over coarse 40 ms RMS when the voice carries one.
+  if (src?.lipSyncTrack) {
+    const timeFn = typeof src.trackTimeSec === "function" ? src.trackTimeSec : () => 0;
+    return createPrecomputedLipAnalyzer(src.lipSyncTrack, timeFn);
+  }
+  return {
+    isAvailable: true,
+    getOpenInfo() {
+      const sr = src.sampleRate || 48000;
+      const buf = src.latest(Math.max(1, Math.round(sr * 0.04)));
+      if (!buf || !buf.length) return { openY: 0 };
+      let sum = 0;
+      for (let i = 0; i < buf.length; i++) sum += buf[i] * buf[i];
+      const rms = Math.sqrt(sum / buf.length);
+      return { openY: rms > 0.004 ? Math.min(1, rms * 4) : 0 };
+    },
+  };
+};
 
 export const patchCharacter = (
   ch,
@@ -60,7 +68,7 @@ export const patchCharacter = (
         needsPseudo = false;
         return origSetAnalyzer(analyzer);
       }
-      if (analyzer.hasPcm && typeof analyzer.latest === "function") {
+      if (analyzer.lipSyncTrack || (analyzer.hasPcm && typeof analyzer.latest === "function")) {
         needsPseudo = false;
         return origSetAnalyzer(makePcmRmsAnalyzer(analyzer));
       }

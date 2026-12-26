@@ -592,7 +592,7 @@ export class Renderer {
 
   // story: {manifest, manifestPath, files: Map(path -> Buffer), language, script}
   // -> {output, report, audio, duration, pageErrors}
-  async render({ story, jobId, signal, warm = null, onProgress = () => {} }) {
+  async render({ story, jobId, signal, warm = null, onProgress = () => {}, lipSyncTracks = null }) {
     const cfg = this.config;
     const files = new Map(story.files);
     const cleanManifestPath = String(story.manifestPath || "stories/0.json").replace(/^\/+/, "");
@@ -636,6 +636,7 @@ export class Renderer {
         hostCueResolve: true,
         rawHttpPipe: !cfg.video.watermark && GpuYuv420Converter.isSupportedDimensions(cfg.video.width, cfg.video.height),
         useRustExporter: cfg.video.useRustExporter !== false,
+        lipSyncTracks: lipSyncTracks || null,
         mp4File: path.join(tempJobDir, "video.mp4"),
         pipeVideoFile: path.join(tempJobDir, "pipe.mp4"),
       };
