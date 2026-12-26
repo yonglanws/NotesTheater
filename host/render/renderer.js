@@ -218,21 +218,14 @@ export const createPipeSession = ({
               faststart: false,
               lowPower: true,
               dedup: true,
+              signal: signal || null,
             });
-            const onAbort = () => { void rs.abort(signal?.reason); };
-            signal?.addEventListener?.("abort", onAbort, { once: true });
             return {
               encoder: `rust:${config?.encoder || "auto"}`,
               writeFrame: (buf) => rs.write(buf, undefined, { dedup: true }),
               repeatLastFrame: (count) => rs.repeatLastFrame(count),
-              async finish() {
-                signal?.removeEventListener?.("abort", onAbort);
-                return rs.finish();
-              },
-              abort() {
-                signal?.removeEventListener?.("abort", onAbort);
-                void rs.abort();
-              },
+              finish: () => rs.finish(),
+              abort: (reason) => rs.abort(reason),
             };
           } catch (err) {
             logger.warn?.(`rust frame pipe unavailable (${err.message}), falling back to ffmpeg pipe`);
@@ -329,20 +322,59 @@ export const createPipeSession = ({
     abort() {
       lastRawFrame = null;
       lastMjpegFrame = null;
-      if (pipe) pipe.abort();
-      else if (initPromise) initPromise.then((p) => p.abort()).catch(() => {});
+      if (pipe) return Promise.resolve(pipe.abort()).catch(() => {});
+      if (initPromise) return initPromise.then((p) => p.abort()).catch(() => {});
+      return Promise.resolve();
     },
   };
 };
 
-const withTimeout = (promise, ms, signal, what) => new Promise((resolve, reject) => {
-  if (signal?.aborted) return reject(signal.reason || new Error("aborted"));
-  const timer = setTimeout(() => reject(new Error(`${what} did not finish within ${Math.round(ms / 1000)} s`)), ms);
-  const abort = () => { clearTimeout(timer); reject(signal.reason || new Error("aborted")); };
+const withTimeout = (promise, ms, signal, what, options = {}) => new Promise((resolve, reject) => {
+  if (signal?.aborted) {
+    try { options.onCancel?.(signal.reason || new Error("aborted")); } catch { /* best-effort cleanup */ }
+    return reject(signal.reason || new Error("aborted"));
+  }
+  let settled = false;
+  const cleanup = () => {
+    clearTimeout(timer);
+    signal?.removeEventListener?.("abort", abort);
+  };
+  const cancelUnderlying = (err) => {
+    if (typeof options.onCancel !== "function") return;
+    try { options.onCancel(err); } catch { /* never let cleanup callback mask the timeout/abort */ }
+  };
+  const timer = setTimeout(() => {
+    if (settled) return;
+    settled = true;
+    cleanup();
+    const err = new Error(`${what} did not finish within ${Math.round(ms / 1000)} s`);
+    cancelUnderlying(err);
+    reject(err);
+  }, ms);
+  const abort = () => {
+    if (settled) return;
+    settled = true;
+    cleanup();
+    cancelUnderlying(signal.reason);
+    reject(signal.reason || new Error("aborted"));
+  };
   signal?.addEventListener("abort", abort, { once: true });
-  promise.then((v) => { clearTimeout(timer); signal?.removeEventListener?.("abort", abort); resolve(v); },
-               (e) => { clearTimeout(timer); signal?.removeEventListener?.("abort", abort); reject(e); });
+  Promise.resolve(promise).then(
+    (v) => { if (!settled) { settled = true; cleanup(); resolve(v); } },
+    (e) => { if (!settled) { settled = true; cleanup(); reject(e); } },
+  );
 });
+
+// Pipe finish must never outlive a timeout or task abort: cancel the wrapper AND kill the underlying ffmpeg/pipe.
+const finishPipeSessionBounded = (pipeSession, cfg, signal) => {
+  const taskMs = Number(cfg?.render?.taskTimeoutMs) > 0 ? Number(cfg.render.taskTimeoutMs) : 300_000;
+  const timeoutMs = Math.max(1000, Math.min(taskMs, 300_000));
+  return withTimeout(
+    Promise.resolve().then(() => pipeSession.finish()),
+    timeoutMs, signal, "the video encoder pipe to finish",
+    { onCancel: () => { try { void pipeSession?.abort?.(); } catch { /* already dead */ } } },
+  );
+};
 
 export class Renderer {
   constructor({ config, logger, browserPool = null }) {
@@ -742,7 +774,7 @@ export class Renderer {
         }),
         (report.captureMode === "webcodecs" || report.captureMode === "rust-ws-pipe")
           ? Promise.resolve(null)
-          : pipeSession.finish(),
+          : finishPipeSessionBounded(pipeSession, cfg, signal),
       ]);
       void pipeResult;
       decodePool.clear();
@@ -770,6 +802,7 @@ export class Renderer {
               frameCount: report.frames,
               injectBt709Vui: true,
               requiresColorConversion: false,
+              signal,
             });
             remuxed = true;
           } catch (err) {
@@ -845,12 +878,13 @@ export class Renderer {
         extraArgs: cfg.render.chromeArgs || [],
         width: job.config.width + 80, height: job.config.height + 80,
         onConsole: (type, text) => this.logger[type === "error" ? "warn" : "debug"]?.(`page: ${text}`),
+        signal,
       });
       await withTimeout(
         browser.navigate(`${pageServer.url}/page.html?job=${encodeURIComponent(job.id)}`),
         Math.min(cfg.render.taskTimeoutMs, 60000), signal, "the render page to load");
       const report = await withTimeout(job.result, Math.min(cfg.render.taskTimeoutMs, 120000), signal, "the smoke page");
-      await pipeSession.finish();
+      await finishPipeSessionBounded(pipeSession, cfg, signal);
       const output = path.join(cfg.paths.output, `${jobId}.mp4`);
       await moveFile(pipeVideoFile, output);
       return { output, report, duration: report.frames / report.fps };

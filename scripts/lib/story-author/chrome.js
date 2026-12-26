@@ -63,6 +63,52 @@ const shouldDisableDevShmUsage = (extraArgs = []) => {
   }
 };
 
+const delay = (ms) => new Promise((r) => setTimeout(r, ms));
+
+const withDeadline = (promise, ms, message) => new Promise((resolve, reject) => {
+  const timer = setTimeout(() => reject(new Error(message)), ms);
+  Promise.resolve(promise).then(
+    (v) => { clearTimeout(timer); resolve(v); },
+    (e) => { clearTimeout(timer); reject(e); },
+  );
+});
+
+const removeProfileDir = async (profile, { retries = 20, delayMs = 200 } = {}) => {
+  if (!profile) return;
+  for (let i = 0; i < retries; i++) {
+    if (!fs.existsSync(profile)) return;
+    try { await fs.promises.rm(profile, { recursive: true, force: true }); return; }
+    catch { if (i + 1 < retries) await delay(delayMs); }
+  }
+};
+
+// Second-stage kill after CDP Browser.close and a soft-exit wait have already timed out: SIGKILL now, then bounded
+// wait. Never awaits an unbounded exit promise; logs PID and returns so close() can still clean up and return.
+const killEscalation = async (proc, exited, { killTimeoutMs = 2000, logger = console } = {}) => {
+  if (!proc || (proc.exitCode !== null && proc.exitCode !== undefined)) return true;
+  try { proc.kill("SIGKILL"); } catch { /* already gone */ }
+  if (process.platform === "win32" && Number.isInteger(proc.pid) && proc.pid > 0) {
+    // Windows has no POSIX SIGKILL delivery to the whole Chromium tree: best-effort taskkill with its own short timeout.
+    try {
+      const tk = spawn("taskkill", ["/pid", String(proc.pid), "/T", "/F"], { stdio: "ignore", windowsHide: true });
+      tk.once("error", () => {});
+      const t = setTimeout(() => { try { tk.kill(); } catch { /* ended */ } }, 2000);
+      t.unref?.();
+      tk.once("close", () => clearTimeout(t));
+      tk.unref?.();
+    } catch { /* best effort */ }
+  }
+  const done = await Promise.race([
+    Promise.resolve(exited).then(() => true, () => true),
+    delay(killTimeoutMs).then(() => false),
+  ]);
+  if (!done) {
+    logger.warn?.(`Chrome process (pid ${proc.pid ?? "unknown"}) still alive ${killTimeoutMs} ms after SIGKILL; ` +
+      "continuing close without blocking on exit");
+  }
+  return done;
+};
+
 export class Browser {
   constructor() {
     // Resolves when the process exits or the DevTools socket closes. The renderer races it against the page's
@@ -98,7 +144,10 @@ export class Browser {
       }
       r(code);
     }));
-    b.exited.then(() => b._resolveClosed?.());
+    b.exited.then(() => {
+      b._resolveClosed?.();
+      void removeProfileDir(b.profile, { retries: 5, delayMs: 200 }).catch(() => {});
+    });
     b.proc.once("error", () => {});
     try {
       const portFile = path.join(b.profile, "DevToolsActivePort");
@@ -212,27 +261,31 @@ export class Browser {
     } finally { clearTimeout(timer); }
   }
 
-  // ends the browser (Browser.close, then the process if it is still running) and removes its profile
-  async close() {
+  // ends the browser (Browser.close, then SIGKILL if it is still running) and removes its profile; never hangs on exit
+  async close({ softTimeoutMs = 5000, killTimeoutMs = 2000, logger = console } = {}) {
     if (this.closed) return;
     this.closed = true;
     this._closing = true;
     try { if (this.ws) this.ws.close(); } catch (_) { /* already closed */ }
     if (this.proc && this.proc.exitCode === null) {
       if (this.browserUrl) {
+        const ws = new WebSocket(this.browserUrl);
         try {
-          const ws = new WebSocket(this.browserUrl);
-          await new Promise((r, j) => { ws.addEventListener("open", r, { once: true }); ws.addEventListener("error", j, { once: true }); });
+          await withDeadline(
+            new Promise((r, j) => { ws.addEventListener("open", r, { once: true }); ws.addEventListener("error", j, { once: true }); }),
+            Math.min(2000, softTimeoutMs), "Browser.close websocket open timed out");
           ws.send(JSON.stringify({ id: 1, method: "Browser.close" }));
-        } catch (_) { /* the process is ended below */ }
+        } catch (_) { /* the process is ended below */ } finally {
+          try { ws.close(); } catch (_) { /* closed */ }
+        }
       }
-      const done = await Promise.race([this.exited.then(() => true), new Promise((r) => setTimeout(() => r(false), 5000))]);
-      if (!done) { this.proc.kill(); await this.exited; }
+      const done = await Promise.race([
+        Promise.resolve(this.exited).then(() => true, () => true),
+        delay(softTimeoutMs).then(() => false),
+      ]);
+      if (!done) await killEscalation(this.proc, this.exited, { killTimeoutMs, logger });
     }
-    for (let i = 0; i < 20 && this.profile && fs.existsSync(this.profile); i++) {
-      try { await fs.promises.rm(this.profile, { recursive: true, force: true }); break; }
-      catch (_) { await new Promise((r) => setTimeout(r, 250)); }
-    }
+    await removeProfileDir(this.profile, { retries: 20, delayMs: 250 });
   }
 }
 
@@ -242,14 +295,23 @@ const cdpSend = (ws, idRef, pending, method, params = {}) => new Promise((resolv
   ws.send(JSON.stringify({ id, method, params }));
 });
 
-const openCdpWs = async (url) => {
+const openCdpWs = async (url, timeoutMs = 3000) => {
   const ws = new WebSocket(url);
   const idRef = { id: 0 };
   const pending = new Map();
-  await new Promise((resolve, reject) => {
-    ws.addEventListener("open", resolve, { once: true });
-    ws.addEventListener("error", () => reject(new Error("cannot connect to the browser")), { once: true });
-  });
+  try {
+    await new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        try { ws.close(); } catch { /* ignore */ }
+        reject(new Error("timed out connecting to the browser"));
+      }, timeoutMs);
+      ws.addEventListener("open", () => { clearTimeout(timer); resolve(); }, { once: true });
+      ws.addEventListener("error", () => { clearTimeout(timer); reject(new Error("cannot connect to the browser")); }, { once: true });
+    });
+  } catch (e) {
+    try { ws.close(); } catch { /* ignore */ }
+    throw e;
+  }
   ws.addEventListener("message", (e) => {
     const m = JSON.parse(e.data);
     if (!m.id) return;
@@ -272,9 +334,13 @@ const openCdpWs = async (url) => {
 // Reusable warm Chrome process pool: each job gets a fresh isolated BrowserContext + page target and disposes it
 // on completion, recycling the browser on crash/disconnect, after maxJobsPerBrowser, or on idle timeout.
 export class BrowserPool {
-  constructor({ maxJobsPerBrowser = 12, idleTimeoutMs = 300000 } = {}) {
+  constructor({ maxJobsPerBrowser = 12, idleTimeoutMs = 300000, closeSoftTimeoutMs = 3000, killTimeoutMs = 2000,
+                logger = console } = {}) {
     this.maxJobsPerBrowser = Math.max(1, maxJobsPerBrowser);
     this.idleTimeoutMs = Math.max(0, idleTimeoutMs);
+    this.closeSoftTimeoutMs = Math.max(50, closeSoftTimeoutMs);
+    this.killTimeoutMs = Math.max(50, killTimeoutMs);
+    this.logger = logger;
     this._entries = new Map();
     this._launchLocks = new Map();
     this._closed = false;
@@ -323,23 +389,32 @@ export class BrowserPool {
       jobs: 0,
       activeCount: 0,
       closed: false,
+      quarantined: false,
       idleTimer: null,
       activeExits: new Set(),
       exited: null,
     };
     entry.exited = new Promise((resolve) => {
       proc.once("exit", (code, signal) => {
-        if (!entry.closed) {
+        const wasClosed = entry.closed;
+        if (!wasClosed) {
           for (const cb of entry.activeExits) {
             try { cb(code, signal, stderrTail); } catch { /* diagnostics */ }
           }
         }
         entry.closed = true;
+        if (entry.idleTimer) { clearTimeout(entry.idleTimer); entry.idleTimer = null; }
         if (this._entries.get(key) === entry) this._entries.delete(key);
         resolve(code);
+        // Process is gone (expected close or abnormal crash): its story-author-pool-* profile dir is never reused.
+        void removeProfileDir(profile, { retries: 10, delayMs: 150 }).catch(() => {});
       });
     });
-    proc.once("error", () => {});
+    proc.once("error", () => {
+      entry.closed = true;
+      if (this._entries.get(key) === entry) this._entries.delete(key);
+      void removeProfileDir(profile, { retries: 5, delayMs: 100 }).catch(() => {});
+    });
 
     try {
       const portFile = path.join(profile, "DevToolsActivePort");
@@ -358,14 +433,10 @@ export class BrowserPool {
     }
   }
 
-  async _closeEntry(entry) {
-    if (!entry || entry.closed) {
-      if (entry?.profile && fs.existsSync(entry.profile)) {
-        for (let i = 0; i < 10; i++) {
-          try { await fs.promises.rm(entry.profile, { recursive: true, force: true }); break; }
-          catch { await new Promise((r) => setTimeout(r, 150)); }
-        }
-      }
+  async _closeEntry(entry, { softTimeoutMs = this.closeSoftTimeoutMs, killTimeoutMs = this.killTimeoutMs } = {}) {
+    if (!entry) return;
+    if (entry.closed) {
+      await removeProfileDir(entry.profile, { retries: 10, delayMs: 150 });
       return;
     }
     entry.closed = true;
@@ -373,29 +444,30 @@ export class BrowserPool {
     if (this._entries.get(entry.key) === entry) this._entries.delete(entry.key);
     if (entry.proc && entry.proc.exitCode === null) {
       if (entry.browserUrl) {
+        let ctrl = null;
         try {
-          const ctrl = await openCdpWs(entry.browserUrl);
-          await ctrl.send("Browser.close").catch(() => {});
-          ctrl.close();
-        } catch { /* kill fallback */ }
+          await withDeadline((async () => {
+            ctrl = await openCdpWs(entry.browserUrl, softTimeoutMs);
+            await ctrl.send("Browser.close");
+          })(), softTimeoutMs, "pooled Browser.close CDP call timed out");
+        } catch { /* kill fallback */ } finally {
+          try { ctrl?.close(); } catch { /* closed */ }
+        }
       }
-      const done = await Promise.race([entry.exited.then(() => true), new Promise((r) => setTimeout(() => r(false), 3000))]);
-      if (!done) {
-        try { entry.proc.kill(); } catch { /* gone */ }
-        await entry.exited;
-      }
+      const done = await Promise.race([
+        Promise.resolve(entry.exited).then(() => true, () => true),
+        delay(softTimeoutMs).then(() => false),
+      ]);
+      if (!done) await killEscalation(entry.proc, entry.exited, { killTimeoutMs, logger: this.logger });
     }
-    for (let i = 0; i < 20 && entry.profile && fs.existsSync(entry.profile); i++) {
-      try { await fs.promises.rm(entry.profile, { recursive: true, force: true }); break; }
-      catch { await new Promise((r) => setTimeout(r, 200)); }
-    }
+    await removeProfileDir(entry.profile, { retries: 20, delayMs: 200 });
   }
 
   async _getEntry(opts) {
     const executable = findBrowser(opts.executable);
     const key = this._keyOf({ executable, gpu: opts.gpu, extraArgs: opts.extraArgs });
     const existing = this._entries.get(key);
-    if (existing && !existing.closed && existing.proc.exitCode === null &&
+    if (existing && !existing.closed && !existing.quarantined && existing.proc.exitCode === null &&
         existing.jobs < this.maxJobsPerBrowser) {
       if (existing.idleTimer) { clearTimeout(existing.idleTimer); existing.idleTimer = null; }
       return existing;
@@ -504,25 +576,44 @@ export class BrowserPool {
       throw e;
     }
 
-    page.close = async () => {
+    let onSignalAbort = null;
+    const removeSignalListener = () => {
+      if (onSignalAbort) signal?.removeEventListener?.("abort", onSignalAbort);
+      onSignalAbort = null;
+    };
+
+    page.close = async ({ quarantine = false } = {}) => {
       if (page.closed) return;
       page.closed = true;
       page._closing = true;
+      removeSignalListener();
       try { if (page.ws) page.ws.close(); } catch { /* closed */ }
       if (onExit) entry.activeExits.delete(onExit);
       entry.activeCount = Math.max(0, entry.activeCount - 1);
       entry.jobs++;
 
+      if (quarantine) entry.quarantined = true;
       if (!entry.closed && entry.proc.exitCode === null) {
+        let cleanDispose = true;
+        const startedAt = Date.now();
+        let c = null;
         try {
-          const c = await openCdpWs(entry.browserUrl);
-          if (targetId) await c.send("Target.closeTarget", { targetId }).catch(() => {});
-          if (browserContextId) await c.send("Target.disposeBrowserContext", { browserContextId }).catch(() => {});
-          c.close();
+          c = await openCdpWs(entry.browserUrl, Math.max(50, 2000 - (Date.now() - startedAt)));
+          const budget = () => Math.max(50, 2000 - (Date.now() - startedAt));
+          if (targetId) await withDeadline(c.send("Target.closeTarget", { targetId }).catch(() => {}), budget(), "closeTarget timed out");
+          if (browserContextId) await withDeadline(c.send("Target.disposeBrowserContext", { browserContextId }).catch(() => {}), budget(), "disposeBrowserContext timed out");
         } catch {
-          await this._closeEntry(entry);
-          return;
+          cleanDispose = false;
+        } finally {
+          try { c?.close(); } catch { /* closed */ }
         }
+        if (!cleanDispose) entry.quarantined = true;
+      }
+      if (entry.quarantined) {
+        // Never hand this browser process to a new job again; close it once any other in-flight jobs on it finish.
+        if (this._entries.get(entry.key) === entry) this._entries.delete(entry.key);
+        if (entry.activeCount === 0) await this._closeEntry(entry);
+        return;
       }
       if (entry.jobs >= this.maxJobsPerBrowser && entry.activeCount === 0) {
         await this._closeEntry(entry);
@@ -534,6 +625,15 @@ export class BrowserPool {
         entry.idleTimer.unref?.();
       }
     };
+
+    if (signal) {
+      onSignalAbort = () => {
+        // Task aborted (user cancel or timeout): close this isolated page/context promptly and, on timeout, quarantine
+        // the underlying browser process so a hung task's late work cannot affect future renders.
+        void page.close({ quarantine: signal.reason?.code === "timeout" }).catch(() => {});
+      };
+      signal.addEventListener("abort", onSignalAbort, { once: true });
+    }
 
     return page;
   }

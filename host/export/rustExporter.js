@@ -11,6 +11,49 @@ import { validateFfmpeg } from "../render/ffmpeg.js";
 
 const execFileAsync = promisify(execFile);
 const localRequire = createRequire(import.meta.url);
+
+// Race a backpressured pipe stdin's 'drain' against child/stdin close/error and external abort, always removing every
+// listener on settle. Without this a dead child (no more 'drain') hangs write()/repeatLastFrame()/finish() forever.
+export const waitForPipeDrain = (stdin, child, signal = null) => new Promise((resolve, reject) => {
+  let settled = false;
+  const cleanup = () => {
+    stdin.removeListener?.("drain", onDrain);
+    stdin.removeListener?.("error", onError);
+    stdin.removeListener?.("close", onStdinClose);
+    child?.removeListener?.("close", onChildClose);
+    child?.removeListener?.("error", onError);
+    signal?.removeEventListener?.("abort", onAbort);
+  };
+  const settle = (fn, val) => {
+    if (settled) return;
+    settled = true;
+    cleanup();
+    fn(val);
+  };
+  const onDrain = () => settle(resolve);
+  const onError = (e) => settle(reject, e instanceof Error ? e : new Error(String(e || "pipe error")));
+  const onStdinClose = () => settle(reject, new Error("pipe stdin closed before drain"));
+  const onChildClose = (code) => settle(reject, new Error(`pipe process exited (code ${code ?? "unknown"}) before stdin drain`));
+  const onAbort = () => settle(reject, signal.reason || new Error("aborted"));
+
+  if (signal?.aborted) return onAbort();
+  if (stdin.destroyed || stdin.closed) return onStdinClose();
+  if (child && ((child.exitCode !== null && child.exitCode !== undefined) || child.signalCode)) {
+    return onChildClose(child.exitCode);
+  }
+
+  stdin.once("drain", onDrain);
+  stdin.once("error", onError);
+  stdin.once("close", onStdinClose);
+  child?.once?.("close", onChildClose);
+  child?.once?.("error", onError);
+  signal?.addEventListener?.("abort", onAbort, { once: true });
+
+  // Close the check-then-listen race window.
+  if (signal?.aborted) onAbort();
+  else if (stdin.destroyed || stdin.closed) onStdinClose();
+  else if (child && ((child.exitCode !== null && child.exitCode !== undefined) || child.signalCode)) onChildClose(child.exitCode);
+});
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
 let cachedBinaryPath;
@@ -438,6 +481,7 @@ export const runRustRemux = async (options) => {
       maxOutputMbps: options.maxOutputMbps ?? 0,
       lowPower,
     }));
+    if (options.signal?.aborted) throw options.signal.reason || new Error("aborted");
     return JSON.parse(raw);
   }
 
@@ -470,7 +514,10 @@ export const runRustRemux = async (options) => {
 
   const durationSec = options.frameCount && options.fps > 0 ? options.frameCount / options.fps : 120;
   const timeoutMs = Math.max(durationSec * 3, 180) * 1000;
-  const { stdout } = await execFileAsync(binary, args, { timeout: timeoutMs, maxBuffer: 16 * 1024 * 1024, windowsHide: true });
+  const { stdout } = await execFileAsync(binary, args, {
+    timeout: timeoutMs, maxBuffer: 16 * 1024 * 1024, windowsHide: true,
+    signal: options.signal || undefined, killSignal: "SIGKILL",
+  });
   return JSON.parse(stdout.trim());
 };
 
@@ -574,6 +621,7 @@ export class RustFramesPipeSession {
     this.napiMod = params.napiMod;
     this.sessionId = params.sessionId;
     this.child = params.child;
+    this.signal = params.signal || null;
     this.stderr = "";
     this.error = null;
     this.settled = false;
@@ -582,6 +630,14 @@ export class RustFramesPipeSession {
     this.frames = 0;
     this.lastChunk = null;
     this.lastResult = null;
+    this._abortPromise = null;
+    this._onSignalAbort = null;
+
+    if (this.signal) {
+      this._onSignalAbort = () => { void this.abort(this.signal.reason || new Error("aborted")); };
+      if (this.signal.aborted) queueMicrotask(() => { void this.abort(this.signal.reason || new Error("aborted")); });
+      else this.signal.addEventListener("abort", this._onSignalAbort, { once: true });
+    }
 
     if (this.child) {
       this.done = new Promise((resolve, reject) => {
@@ -652,6 +708,7 @@ export class RustFramesPipeSession {
         napiMod,
         sessionId,
         child: null,
+        signal: options.signal || null,
       });
     }
 
@@ -682,6 +739,7 @@ export class RustFramesPipeSession {
       napiMod: null,
       sessionId: null,
       child,
+      signal: options.signal || null,
     });
   }
 
@@ -691,6 +749,8 @@ export class RustFramesPipeSession {
 
     if (this.napiMod && this.sessionId !== null) {
       const op = this.queue.then(async () => {
+        if (this.signal?.aborted) throw this.signal.reason || new Error("aborted");
+        if (this.sessionId === null || this.error) throw this.error || new Error("pipe session is closed");
         if (buf.byteLength === 0) return;
         const framesInChunk = this.frameBytes > 0
           ? Math.max(1, Math.floor(buf.byteLength / this.frameBytes))
@@ -708,6 +768,7 @@ export class RustFramesPipeSession {
     }
 
     const op = this.queue.then(async () => {
+      if (this.signal?.aborted) throw this.signal.reason || new Error("aborted");
       if (this.error) throw this.error;
       if (this.settled) throw new Error("ournotes-export-rs pipe-encode closed before write");
       if (buf.byteLength === 0) return;
@@ -720,8 +781,11 @@ export class RustFramesPipeSession {
         this.lastChunk = Buffer.from(buf);
       }
       for (let r = 0; r < repeatCount; r++) {
+        if (this.error) throw this.error;
+        if (this.settled) throw new Error("ournotes-export-rs pipe-encode closed before write");
+        if (this.signal?.aborted) throw this.signal.reason || new Error("aborted");
         if (!this.child.stdin.write(buf)) {
-          await new Promise((resolve) => this.child.stdin.once("drain", resolve));
+          await waitForPipeDrain(this.child.stdin, this.child, this.signal);
         }
         const n = this.frameBytes > 0 ? Math.max(1, Math.floor(buf.byteLength / this.frameBytes)) : 1;
         this.frames += n;
@@ -740,18 +804,23 @@ export class RustFramesPipeSession {
     if (n === 0) return Promise.resolve();
     if (this.napiMod && this.sessionId !== null) {
       const op = this.queue.then(async () => {
+        if (this.signal?.aborted) throw this.signal.reason || new Error("aborted");
+        if (this.sessionId === null || this.error) throw this.error || new Error("pipe session is closed");
         this.frames = await this.napiMod.repeatPipeFrameAsync(this.sessionId, n);
       });
       this.queue = op.catch(() => {});
       return op;
     }
     const op = this.queue.then(async () => {
+      if (this.signal?.aborted) throw this.signal.reason || new Error("aborted");
       if (this.error) throw this.error;
       if (this.settled) throw new Error("ournotes-export-rs pipe-encode closed before repeat");
       if (!this.lastChunk) throw new Error("cannot repeatLastFrame before any frame was written");
       for (let r = 0; r < n; r++) {
+        if (this.error || this.settled) throw this.error || new Error("ournotes-export-rs pipe-encode closed during repeat");
+        if (this.signal?.aborted) throw this.signal.reason || new Error("aborted");
         if (!this.child.stdin.write(this.lastChunk)) {
-          await new Promise((resolve) => this.child.stdin.once("drain", resolve));
+          await waitForPipeDrain(this.child.stdin, this.child, this.signal);
         }
         this.frames += 1;
       }
@@ -761,32 +830,59 @@ export class RustFramesPipeSession {
   }
 
   async finish() {
-    await this.queue;
-    if (this.napiMod && this.sessionId !== null) {
-      const raw = await this.napiMod.finishPipeSessionAsync(this.sessionId);
-      this.sessionId = null;
-      this.lastResult = JSON.parse(raw);
+    try {
+      await this.queue;
+      if (this.signal?.aborted) throw this.signal.reason || new Error("aborted");
+      if (this.napiMod && this.sessionId !== null) {
+        const sid = this.sessionId;
+        const raw = await this.napiMod.finishPipeSessionAsync(sid);
+        if (this.sessionId === sid) this.sessionId = null;
+        if (this.error) throw this.error;
+        this.lastResult = JSON.parse(raw);
+        return this.lastResult;
+      }
+      if (this.error) throw this.error;
+      this.eofSent = true;
+      await Promise.race([
+        new Promise((resolve) => {
+          if (!this.child?.stdin || this.child.stdin.destroyed || this.child.stdin.writableEnded) return resolve();
+          this.child.stdin.end(() => resolve());
+        }),
+        this.done,
+      ]);
+      await this.done;
+      if (this.error) throw this.error;
+      this.lastResult = { ok: true, outputPath: this.outputPath, frames: this.frames, encoder: "cli" };
       return this.lastResult;
+    } finally {
+      if (this._onSignalAbort) {
+        this.signal?.removeEventListener("abort", this._onSignalAbort);
+        this._onSignalAbort = null;
+      }
     }
-    if (this.error) throw this.error;
-    this.eofSent = true;
-    await new Promise((resolve) => {
-      if (!this.child?.stdin || this.child.stdin.destroyed) return resolve();
-      this.child.stdin.end(resolve);
-    });
-    await this.done;
-    this.lastResult = { ok: true, outputPath: this.outputPath, frames: this.frames, encoder: "cli" };
-    return this.lastResult;
   }
 
   async abort(reason) {
-    this.error ??= reason || new Error("RustFramesPipeSession aborted");
-    if (this.napiMod && this.sessionId !== null) {
-      try { this.napiMod.abortPipeSession(this.sessionId); } catch { /* ignore */ }
-      this.sessionId = null;
-    } else if (this.child && !this.settled) {
-      try { this.child.kill("SIGKILL"); } catch { /* ignore */ }
-      await this.done.catch(() => {});
-    }
+    if (this._abortPromise) return this._abortPromise;
+    this._abortPromise = (async () => {
+      if (this._onSignalAbort) {
+        this.signal?.removeEventListener("abort", this._onSignalAbort);
+        this._onSignalAbort = null;
+      }
+      this.error ??= reason || new Error("RustFramesPipeSession aborted");
+      if (this.napiMod && this.sessionId !== null) {
+        const sid = this.sessionId;
+        this.sessionId = null;
+        try { this.napiMod.abortPipeSession(sid); } catch { /* ignore */ }
+      } else if (this.child && !this.settled) {
+        try { this.child.kill("SIGKILL"); } catch { /* ignore */ }
+        // Bound even the post-SIGKILL wait: never hang a caller of abort() forever on an unkillable child.
+        await Promise.race([
+          this.done.catch(() => {}),
+          new Promise((r) => { const t = setTimeout(r, 5000); t.unref?.(); }),
+        ]);
+      }
+    })();
+    return this._abortPromise;
   }
 }
