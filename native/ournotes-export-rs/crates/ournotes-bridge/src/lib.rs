@@ -21,6 +21,22 @@ use tungstenite::http::StatusCode;
 const KIND_WRITE_FILE_AT: u8 = 1;
 const KIND_PIPE_FRAME: u8 = 2;
 const KIND_REPEAT_FRAME: u8 = 3;
+const FLAG_PIPE_DEDUP: u8 = 2;
+
+/// Parse the 16-byte little-endian bridge frame header: u32 streamId (0..4), u8 kind (4),
+/// u8 flags (5), u16 reserved (6..8, ignored on decode), u64 offsetOrCount (8..16).
+/// Returns `(stream_id, kind, flags, offset_or_count)`, or `None` when fewer than 16 bytes are given.
+/// Trailing payload bytes in `bin[16..]` are ignored so callers pass the full binary message.
+fn parse_bridge_header(bin: &[u8]) -> Option<(u32, u8, u8, u64)> {
+    if bin.len() < 16 {
+        return None;
+    }
+    let stream_id = u32::from_le_bytes(bin[0..4].try_into().ok()?);
+    let kind = bin[4];
+    let flags = bin[5];
+    let offset_or_count = u64::from_le_bytes(bin[8..16].try_into().ok()?);
+    Some((stream_id, kind, flags, offset_or_count))
+}
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -611,13 +627,9 @@ fn handle_connection(
                 }
             }
             Message::Binary(bin) => {
-                if bin.len() < 16 {
+                let Some((stream_id, kind, flags, offset_or_count)) = parse_bridge_header(&bin) else {
                     continue;
-                }
-                let stream_id = u32::from_le_bytes(bin[0..4].try_into().unwrap());
-                let kind = bin[4];
-                let flags = bin[5];
-                let offset_or_count = u64::from_le_bytes(bin[8..16].try_into().unwrap());
+                };
 
                 let op_res = match (kind, targets.get_mut(&stream_id)) {
                     (KIND_WRITE_FILE_AT, Some(StreamTarget::File(sink))) => {
@@ -625,7 +637,7 @@ fn handle_connection(
                     }
                     (KIND_PIPE_FRAME, Some(StreamTarget::Pipe(pipe))) => {
                         let repeat = (offset_or_count.max(1)).min(u64::from(u32::MAX)) as u32;
-                        let dedup = if (flags & 2) != 0 { Some(true) } else { None };
+                        let dedup = if (flags & FLAG_PIPE_DEDUP) != 0 { Some(true) } else { None };
                         pipe.write_chunk_owned(bin, 16, Some(1), repeat, dedup)
                     }
                     (KIND_REPEAT_FRAME, Some(StreamTarget::Pipe(pipe))) => {
@@ -663,6 +675,74 @@ fn handle_connection(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn decode_hex(s: &str) -> Vec<u8> {
+        assert_eq!(s.len() % 2, 0, "hex string must have even length");
+        (0..s.len() / 2)
+            .map(|i| u8::from_str_radix(&s[i * 2..i * 2 + 2], 16).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn golden_vectors_bridge_header_16b_roundtrip() {
+        let raw = include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../../../test-vectors/bridge-header-16b.json"
+        ));
+        let v: serde_json::Value = serde_json::from_str(raw).unwrap();
+        assert_eq!(v["headerBytes"].as_u64().unwrap(), 16);
+
+        assert_eq!(v["kinds"]["writeFileAt"].as_u64().unwrap(), u64::from(KIND_WRITE_FILE_AT));
+        assert_eq!(v["kinds"]["pipeFrame"].as_u64().unwrap(), u64::from(KIND_PIPE_FRAME));
+        assert_eq!(v["kinds"]["repeatFrame"].as_u64().unwrap(), u64::from(KIND_REPEAT_FRAME));
+        // N's stream dispatcher routes kinds 1..3 (chunked pipe kind 4 is S's frame chunking protocol);
+        // the 16-byte wire header layout itself is shared and parsed uniformly by parse_bridge_header.
+        assert_eq!(v["kinds"]["pipeFrameChunk"].as_u64().unwrap(), 4);
+
+        assert_eq!(v["flags"]["writeFileAt"].as_u64().unwrap(), 0);
+        assert_eq!(v["flags"]["pipeDedup"].as_u64().unwrap(), u64::from(FLAG_PIPE_DEDUP));
+        assert_eq!(v["flags"]["chunkFirst"].as_u64().unwrap(), 1);
+        assert_eq!(v["flags"]["chunkLast"].as_u64().unwrap(), u64::from(FLAG_PIPE_DEDUP));
+        assert_eq!(
+            v["appendOffsetDecimal"].as_str().unwrap().parse::<u64>().unwrap(),
+            u64::MAX
+        );
+
+        for case in v["cases"].as_array().unwrap() {
+            let name = case["name"].as_str().unwrap();
+            let stream_id = u32::try_from(case["streamId"].as_u64().unwrap()).unwrap();
+            let kind = u8::try_from(case["kind"].as_u64().unwrap()).unwrap();
+            let flags = u8::try_from(case["flags"].as_u64().unwrap()).unwrap();
+            let reserved = case["reserved"].as_u64().unwrap();
+            assert_eq!(reserved, 0, "case {name}: reserved must be zero");
+            let offset = case["offsetOrCountDecimal"].as_str().unwrap().parse::<u64>().unwrap();
+            let expected_hex = case["hex"].as_str().unwrap();
+
+            let mut encoded = [0u8; 16];
+            encoded[0..4].copy_from_slice(&stream_id.to_le_bytes());
+            encoded[4] = kind;
+            encoded[5] = flags;
+            encoded[6..8].copy_from_slice(&0u16.to_le_bytes());
+            encoded[8..16].copy_from_slice(&offset.to_le_bytes());
+            let hex: String = encoded.iter().map(|b| format!("{b:02x}")).collect();
+            assert_eq!(hex, expected_hex, "case {name}: encoded hex mismatch");
+
+            let decoded = decode_hex(expected_hex);
+            assert_eq!(decoded.len(), 16);
+            assert_eq!(parse_bridge_header(&decoded), Some((stream_id, kind, flags, offset)), "case {name}");
+
+            let mut full_frame = decoded.clone();
+            full_frame.extend_from_slice(b"frame-payload");
+            assert_eq!(
+                parse_bridge_header(&full_frame),
+                Some((stream_id, kind, flags, offset)),
+                "case {name}: parser must ignore trailing payload bytes"
+            );
+        }
+
+        assert_eq!(parse_bridge_header(&[0u8; 15]), None);
+        assert_eq!(parse_bridge_header(&[]), None);
+    }
 
     #[test]
     fn bridge_server_rejects_port_9881_and_streams_files() {

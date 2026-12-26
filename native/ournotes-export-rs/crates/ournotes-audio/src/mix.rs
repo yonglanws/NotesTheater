@@ -1907,6 +1907,68 @@ mod tests {
     }
 
     #[test]
+    fn golden_vectors_soft_limiter_match_spec() {
+        let raw = include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../../../test-vectors/audio-soft-limiter.json"
+        ));
+        let v: serde_json::Value = serde_json::from_str(raw).unwrap();
+        let knee = v["knee"].as_f64().unwrap();
+        let ceiling = v["ceiling"].as_f64().unwrap();
+        let tol = v["tolerance"].as_f64().unwrap();
+        assert!((knee - f64::from(LIMITER_KNEE)).abs() < 1e-6);
+        assert!((ceiling - f64::from(LIMITER_CEILING)).abs() < 1e-6);
+        assert!(tol > 0.0 && tol <= 1e-4);
+
+        let mut max_err = 0.0_f64;
+        for (i, c) in v["cases"].as_array().unwrap().iter().enumerate() {
+            let input = &c["input"];
+            let expected = c["expected"].as_f64().unwrap();
+            let x = match input {
+                serde_json::Value::String(s) => match s.as_str() {
+                    "NaN" => f32::NAN,
+                    "Infinity" => f32::INFINITY,
+                    "-Infinity" => f32::NEG_INFINITY,
+                    other => panic!("unknown non-finite sentinel {other:?}"),
+                },
+                other => other.as_f64().unwrap() as f32,
+            };
+            let y = soft_limit_sample(x);
+            assert!(y.is_finite(), "case {i}: soft_limit_sample({x:?}) must return finite");
+            assert!(y.is_finite() && y.abs() <= LIMITER_CEILING);
+            if !x.is_finite() {
+                assert_eq!(y, 0.0, "case {i}: non-finite input must map to exact 0");
+            }
+            if input.is_number() {
+                assert!(
+                    f64::from(y.abs()) <= ceiling + tol,
+                    "case {i}: |y|={} exceeds ceiling {ceiling}",
+                    y.abs()
+                );
+            }
+            let err = (f64::from(y) - expected).abs();
+            assert!(
+                err <= tol,
+                "case {i}: input {input} -> actual {y}, expected {expected} (err {err} > tol {tol})"
+            );
+            max_err = max_err.max(err);
+        }
+
+        let i16_ceiling_bound = 0.8912509_f64 * 32768.0 + 1.0;
+        for probe in [1.5_f32, -1.5, 0.5, -0.5, 2.0, -2.0] {
+            let s = float_to_i16_sample(probe);
+            assert!(
+                f64::from(s).abs() <= i16_ceiling_bound,
+                "float_to_i16_sample({probe}) = {s} exceeds ceiling magnitude bound {i16_ceiling_bound}"
+            );
+        }
+        assert_eq!(float_to_i16_sample(0.5), (0.5_f32 * 32767.0).round() as i16);
+        assert_eq!(float_to_i16_sample(-0.5), (-0.5_f32 * 32768.0).round() as i16);
+        assert_eq!(float_to_i16_sample(f32::NAN), 0);
+        eprintln!("golden soft limiter: max_abs_err={max_err:.6e}");
+    }
+
+    #[test]
     fn mix_recording_events_ducks_bgm_under_voice_and_scales_se() {
         let tmp = std::env::temp_dir().join(format!("ournotes-rec-duck-{}", std::process::id()));
         let _ = std::fs::create_dir_all(&tmp);

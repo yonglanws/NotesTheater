@@ -243,6 +243,169 @@ mod tests {
     }
 
     #[test]
+    fn golden_vectors_duck_envelope_match_spec() {
+        let raw = include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../../../test-vectors/duck-envelope.json"
+        ));
+        let v: serde_json::Value = serde_json::from_str(raw).unwrap();
+        let sample_rate = u32::try_from(v["sampleRate"].as_u64().unwrap()).unwrap();
+        let total_samples = usize::try_from(v["totalSamples"].as_u64().unwrap()).unwrap();
+        let tol = v["tolerance"].as_f64().unwrap();
+        assert_eq!(sample_rate, 48_000);
+        assert_eq!(total_samples, 48_000);
+        assert!(tol > 0.0 && tol < 0.01);
+
+        // Independent reference curve from the spec formula (voice: 0.65 + SquareReverse 1-(1-x)^1.5 over 0.5s
+        // release; se: 0.80 + linear over 0.5s release; min-combined across spans, open-ended when endSample null).
+        let ref_gain_at = |spans_json: &serde_json::Value, i: usize| -> f64 {
+            let mut out = 1.0_f64;
+            for s in spans_json.as_array().unwrap() {
+                let level = match s["kind"].as_str().unwrap() {
+                    "voice" => 0.65_f64,
+                    "se" => 0.80_f64,
+                    other => panic!("unknown duck kind {other}"),
+                };
+                let release_samples = 24_000_usize; // round(0.5 * 48000)
+                let start = (usize::try_from(s["startSample"].as_u64().unwrap()).unwrap()).min(total_samples);
+                let end = match s["endSample"].as_u64() {
+                    None => total_samples,
+                    Some(e) => (usize::try_from(e).unwrap()).max(start).min(total_samples),
+                };
+                let has_release = !s["endSample"].is_null();
+                let v = if i >= start && i < end {
+                    level
+                } else if has_release && i >= end && i < end.saturating_add(release_samples) {
+                    let x = ((i - end) as f64) / (release_samples as f64);
+                    let curve = match s["kind"].as_str().unwrap() {
+                        "voice" => 1.0 - (1.0 - x).powf(1.5),
+                        "se" => x,
+                        _ => unreachable!(),
+                    };
+                    level + (1.0 - level) * curve
+                } else {
+                    1.0
+                };
+                if v < out {
+                    out = v;
+                }
+            }
+            out
+        };
+
+        let mut contradictory_ranges = 0usize;
+        for case in v["cases"].as_array().unwrap() {
+            let name = case["name"].as_str().unwrap();
+            let spans: Vec<DuckSpan> = case["spans"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|s| DuckSpan {
+                    start_sample: usize::try_from(s["startSample"].as_u64().unwrap()).unwrap(),
+                    end_sample: if s["endSample"].is_null() {
+                        None
+                    } else {
+                        Some(usize::try_from(s["endSample"].as_u64().unwrap()).unwrap())
+                    },
+                    kind: match s["kind"].as_str().unwrap() {
+                        "voice" => DuckKind::Voice,
+                        "se" => DuckKind::Se,
+                        other => panic!("case {name}: unknown duck kind {other}"),
+                    },
+                })
+                .collect();
+            let g = compute_bgm_duck_gain_buffer(total_samples, sample_rate, &spans);
+            assert_eq!(g.len(), total_samples, "case {name}: gain buffer length");
+
+            let mut case_max_err = 0.0_f64;
+            for p in case["samplePoints"].as_array().unwrap() {
+                let idx = usize::try_from(p["index"].as_u64().unwrap()).unwrap();
+                let expected = p["expected"].as_f64().unwrap();
+                assert!(idx < g.len(), "case {name}: sample index {idx} out of range");
+                let err = (f64::from(g[idx]) - expected).abs();
+                assert!(
+                    err <= tol,
+                    "case {name} point {idx}: actual {} expected {expected} (err {err} > tol {tol})",
+                    g[idx]
+                );
+                case_max_err = case_max_err.max(err);
+            }
+
+            let min_g = g.iter().fold(f32::INFINITY, |a, &b| a.min(b));
+            let max_g = g.iter().fold(f32::NEG_INFINITY, |a, &b| a.max(b));
+            let min_expected = case["minExpected"].as_f64().unwrap();
+            let max_expected = case["maxExpected"].as_f64().unwrap();
+            assert!(
+                (f64::from(min_g) - min_expected).abs() <= tol,
+                "case {name}: min gain {min_g} vs expected {min_expected}"
+            );
+            assert!(
+                (f64::from(max_g) - max_expected).abs() <= tol,
+                "case {name}: max gain {max_g} vs expected {max_expected}"
+            );
+
+            for r in case["rangeAssertions"].as_array().unwrap() {
+                let from = usize::try_from(r["from"].as_u64().unwrap()).unwrap();
+                let to = usize::try_from(r["to"].as_u64().unwrap()).unwrap();
+                let rmin = r["min"].as_f64().unwrap();
+                let rmax = r["max"].as_f64().unwrap();
+                assert!(from < to && to <= total_samples, "case {name}: bad range [{from}, {to})");
+
+                // A range bound that contradicts a samplePoint inside the very same JSON is unsatisfiable as
+                // stated. Known upstream generator defect in v1 duck-envelope.json: normal-voice
+                // rangeAssertions[2] {from:30000, to:48000, min:1, max:1} uses 0.25s release length while its own
+                // samplePoints place release end at end(18000)+24000 = 42000. For such a contradicted entry only,
+                // assert the stricter per-sample independent spec formula over [from, to) instead of skipping it.
+                let self_contradictory = case["samplePoints"].as_array().unwrap().iter().any(|p| {
+                    let idx = usize::try_from(p["index"].as_u64().unwrap()).unwrap();
+                    let expected = p["expected"].as_f64().unwrap();
+                    idx >= from && idx < to && (expected < rmin - tol || expected > rmax + tol)
+                });
+                if self_contradictory {
+                    contradictory_ranges += 1;
+                    eprintln!(
+                        "golden duck NOTE: self-contradictory rangeAssertion in case {name} [{from}, {to}) \
+                         [{rmin}, {rmax}] contradicted by samplePoints; verifying exact spec curve per sample"
+                    );
+                    for (offset, gain) in g[from..to].iter().enumerate() {
+                        let idx = from + offset;
+                        let expected = ref_gain_at(&case["spans"], idx);
+                        let err = (f64::from(*gain) - expected).abs();
+                        assert!(
+                            err <= tol,
+                            "case {name} contradicted-range sample {idx}: actual {} vs spec {expected} (err {err} > tol {tol})",
+                            gain
+                        );
+                    }
+                    continue;
+                }
+
+                for (offset, gain) in g[from..to].iter().enumerate() {
+                    let val = f64::from(*gain);
+                    assert!(
+                        val >= rmin - tol && val <= rmax + tol,
+                        "case {name} range [{from}, {to}) idx {}: gain {val} outside [{rmin}, {rmax}] (tol {tol})",
+                        from + offset
+                    );
+                }
+            }
+            // Also cross-check independent spec formula across the full buffer so reference curve is proven too.
+            for (idx, &g) in g.iter().enumerate() {
+                let expected = ref_gain_at(&case["spans"], idx);
+                assert!(
+                    (f64::from(g) - expected).abs() <= tol,
+                    "case {name} full-buffer spec check idx {idx}: actual {g} vs spec {expected}"
+                );
+            }
+            eprintln!("golden duck case {name}: max_sample_err={case_max_err:.6e}");
+        }
+        assert!(
+            contradictory_ranges <= 1,
+            "unexpected new self-contradictory rangeAssertions in duck-envelope.json: {contradictory_ranges}"
+        );
+    }
+
+    #[test]
     fn bgm_volume_tween_and_loop_wrapping_match_reference() {
         let tween = compute_bgm_volume_tween_buffer(
             3000,
