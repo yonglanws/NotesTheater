@@ -3,9 +3,11 @@
 import { assertServiceHttpUrl } from "../net/urlGuard.js";
 
 const sleep = (ms, signal) => new Promise((resolve, reject) => {
-  if (signal?.aborted) return reject(signal.reason || new Error("aborted"));
-  const t = setTimeout(resolve, ms);
-  signal?.addEventListener("abort", () => { clearTimeout(t); reject(signal.reason || new Error("aborted")); }, { once: true });
+  if (signal?.aborted) { reject(signal.reason || new Error("aborted")); return; }
+  const cleanup = () => signal?.removeEventListener("abort", onAbort);
+  const t = setTimeout(() => { cleanup(); resolve(); }, ms);
+  const onAbort = () => { clearTimeout(t); cleanup(); reject(signal.reason || new Error("aborted")); };
+  signal?.addEventListener("abort", onAbort, { once: true });
 });
 
 const endpoint = (baseUrl) => {
@@ -164,7 +166,11 @@ export class LLMClient {
     let last = null;
     for (let attempt = 0; attempt <= retries; attempt++) {
       if (opts.signal?.aborted) throw opts.signal.reason || new Error("aborted");
-      if (attempt) await sleep(Math.min(8000, 700 * 2 ** (attempt - 1)), opts.signal);
+      if (attempt) {
+        const baseDelay = Math.min(8000, 700 * 2 ** (attempt - 1));
+        // +/-20% jitter prevents parallel AI jobs from retrying in lockstep against the shared gateway.
+        await sleep(Math.round(baseDelay * (0.8 + Math.random() * 0.4)), opts.signal);
+      }
       try {
         // A truncated answer (finish_reason=length) is retried with a bigger budget; the cap is only a guard
         // against an operator setting an absurd value, not a provider limit.

@@ -287,3 +287,75 @@ test("LLMClient stageOverride strips agent-/-repair, omits empty extraBody reaso
     globalThis.fetch = realFetch;
   }
 });
+
+test("LLM backoff abort rejects promptly during sleep, sends no extra request, and removes listeners", async () => {
+  let calls = 0;
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = async () => {
+    calls++;
+    return new Response("gateway boom", { status: 500 });
+  };
+  try {
+    const client = new LLMClient({
+      enabled: true, baseUrl: "https://api.example.com/v1", model: "test", apiKey: "k",
+      timeoutMs: 5000, retries: 3,
+    }, { logger: quietLogger() });
+    const controller = new AbortController();
+    const reason = new Error("operator cancelled job");
+    // Track abort listener add/remove on this signal to verify sleep cleans up its listener on abort.
+    let added = 0, removed = 0;
+    const origAdd = controller.signal.addEventListener.bind(controller.signal);
+    const origRemove = controller.signal.removeEventListener.bind(controller.signal);
+    controller.signal.addEventListener = (type, fn, opts) => { if (type === "abort") added++; return origAdd(type, fn, opts); };
+    controller.signal.removeEventListener = (type, fn, opts) => { if (type === "abort") removed++; return origRemove(type, fn, opts); };
+
+    setTimeout(() => controller.abort(reason), 50);
+    const t0 = Date.now();
+    await assert.rejects(
+      () => client.chat([{ role: "user", content: "hi" }], { signal: controller.signal }),
+      (e) => e === reason,
+    );
+    const elapsed = Date.now() - t0;
+    assert.ok(elapsed < 350, `aborted backoff rejected in ${elapsed}ms (expected < 350ms, full backoff >= 560ms)`);
+    assert.equal(calls, 1, "aborted during backoff must never issue a 2nd HTTP request");
+    assert.ok(added >= 2 && removed >= 1, `abort listeners removed on settle (added=${added}, removed=${removed})`);
+
+    // Pre-aborted signal rejects before sending any request.
+    const pre = new AbortController();
+    pre.abort(new Error("already aborted"));
+    const before = calls;
+    await assert.rejects(() => client.chat([{ role: "user", content: "hi" }], { signal: pre.signal }), /already aborted/);
+    assert.equal(calls, before);
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+});
+
+test("LLM backoff applies +/-20% jitter around exponential base delay", async () => {
+  const realFetch = globalThis.fetch;
+  const realRandom = Math.random;
+  globalThis.fetch = async () => new Response("busy", { status: 429 });
+  try {
+    const client = new LLMClient({
+      enabled: true, baseUrl: "https://api.example.com/v1", model: "test", apiKey: "k",
+      timeoutMs: 5000, retries: 1,
+    }, { logger: quietLogger() });
+
+    Math.random = () => 0; // multiplier = 0.8 -> 700 * 0.8 = 560ms
+    let t0 = Date.now();
+    await assert.rejects(() => client.chat([{ role: "user", content: "hi" }]));
+    const lowElapsed = Date.now() - t0;
+
+    Math.random = () => 1; // multiplier = 1.2 -> 700 * 1.2 = 840ms
+    t0 = Date.now();
+    await assert.rejects(() => client.chat([{ role: "user", content: "hi" }]));
+    const highElapsed = Date.now() - t0;
+
+    assert.ok(lowElapsed >= 450 && lowElapsed < 710, `low jitter elapsed ${lowElapsed}ms expected around 560ms`);
+    assert.ok(highElapsed >= 730 && highElapsed < 1100, `high jitter elapsed ${highElapsed}ms expected around 840ms`);
+    assert.ok(highElapsed - lowElapsed >= 150, `jitter spread ${highElapsed - lowElapsed}ms separates 0.8x from 1.2x`);
+  } finally {
+    globalThis.fetch = realFetch;
+    Math.random = realRandom;
+  }
+});
