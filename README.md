@@ -110,7 +110,7 @@ npm run tts:check -- --synthesize # 试音到 output/tts-check/
 - 暂无 TTS 服务时把 `tts.enabled` 设为 `false`（或 `OURNOTES_TTS_ENABLED=false`），成片照常导出、只是没有角色配音；BGM/SE 仍按 `bgm.*` 与脚本事件混音。如果改成纯环境变量方式跑裸机，把对应环境变量在 shell 导出即可（例如 `OURNOTES_TTS_ENABLED=false npm start`）。
 - 密钥环境变量：`llm.apiKeyEnv` 默认指向 `OURNOTES_LLM_API_KEY`（可用 `OURNOTES_LLM_API_KEY_ENV` 改指向的环境变量名）；`security.apiKeyEnv` 默认 `OURNOTES_API_KEY`；`tts.apiKeyEnv` 代码默认 `""`（不发送 TTS 密钥），要给 TTS 加 key 必须设 `tts.apiKeyEnv: OURNOTES_TTS_API_KEY`（或 `OURNOTES_TTS_API_KEY_ENV=OURNOTES_TTS_API_KEY`）再提供 `OURNOTES_TTS_API_KEY` 的值。
 - 相对路径基准：`paths.*`、`tts.voicesFile` 等相对路径相对**仓库根目录**（`ROOT`）解析，不受自定义 `config.yaml` 所在位置影响。
-- 裸机 Linux GPU 渲染注意：配置向导会写出 `render.gpu: true` 和 `render.chromeArgs: []`，而 `config.js` 只在环境变量 `OURNOTES_GPU_PROFILE=intel|nvidia` 分支里补默认 Vulkan `chromeArgs`。裸机向导用户若走 Linux GPU 渲染，请在 `config.yaml` 的 `render.chromeArgs` 手动补 `["--use-gl=angle", "--use-angle=vulkan", "--enable-features=Vulkan"]`（Intel）或 `["--use-angle=vulkan"]`（NVIDIA），或在 shell 中导出 `OURNOTES_GPU_PROFILE` 与 `OURNOTES_CHROME_ARGS`（完整说明见 [host.md](docs/host.md)）。
+- 裸机 Linux GPU 渲染：配置向导会写出 `render.gpu: true` 和 `render.chromeArgs: []`；`config.js` 在 Linux 下只要最终 `render.gpu` 为 `true` 且未提供非空 YAML `chromeArgs` 或 `OURNOTES_CHROME_ARGS` 环境变量，就会自动补默认 ANGLE/Vulkan `chromeArgs`（有 `OURNOTES_GPU_PROFILE=nvidia` 时用 `["--use-angle=vulkan"]`，其余情况用 Intel/通用 ANGLE Vulkan 组 `["--use-gl=angle", "--use-angle=vulkan", "--enable-features=Vulkan"]`）。想完全自定义参数时写非空 `render.chromeArgs` 或 `OURNOTES_CHROME_ARGS` 即可原样覆盖（完整说明见 [host.md](docs/host.md)）。
 
 ## 常用接口
 

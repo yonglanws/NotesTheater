@@ -310,6 +310,7 @@ export function buildConfigYaml(cfg) {
     "render:",
     `  preset: ${yamlString(renderPreset)}`,
     `  gpu: ${useGpuRender}`,
+    "  # chromeArgs 为 [] 且 Linux 下 gpu: true 时，config.js 会自动补默认 ANGLE/Vulkan 参数（非空数组则原样使用）",
     "  chromeArgs: []",
     "",
     "queue:",

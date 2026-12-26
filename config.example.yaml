@@ -337,7 +337,8 @@ render:
                              # Windows/macOS 用 GPU profile 只改编码器，要 GPU 渲染需显式设 OURNOTES_RENDER_GPU=true。
   chrome: ""                 # Chrome/Chromium/Edge 可执行文件；留空自动查找（env: OURNOTES_CHROME）
   chromeArgs: []             # 额外 Chrome 启动参数（env: OURNOTES_CHROME_ARGS，按空白字符拆分后整体替换数组——含空格的单个参数会被拆开）
-                             # Linux + Intel/NVIDIA 用 GPU profile 默认会带 ANGLE Vulkan 参数，也可手写 ["--use-angle=vulkan"]
+                             # Linux 下只要 render.gpu 为 true 且此处留空 []（或 GPU profile 未设 chromeArgs），就自动补默认 ANGLE/Vulkan 参数；
+                             # 写非空数组或设 OURNOTES_CHROME_ARGS 则原样使用你的参数（如 ["--use-angle=vulkan"]）
   core: ""                   # Live2D Cubism Core 本地路径或 URL；留空用 Live2D 官方 CDN（env: OURNOTES_CORE）
                              # fetch-story 会存到 <site>/vendor/，可直接指向它
   motionsync: ""             # 可选 MotionSync Core；直接渲染站点剧情时用于语音口型

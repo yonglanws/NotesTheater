@@ -541,6 +541,17 @@ export const loadConfig = ({ file = undefined, logger = console, platform = proc
     const parsedArgs = String(env("OURNOTES_CHROME_ARGS")).trim().split(/\s+/).filter(Boolean);
     cfg.render.chromeArgs = parsedArgs;
   }
+  // On Linux, YAML `render.gpu: true` (or OURNOTES_RENDER_GPU=true, including wizard configs with `chromeArgs: []`)
+  // also needs ANGLE/Vulkan flags, not only OURNOTES_GPU_PROFILE presets. Non-empty YAML chromeArgs or any explicit
+  // OURNOTES_CHROME_ARGS env value (including "" to explicitly clear) always win.
+  const yamlChromeArgsExplicit = isObj(disk.render) && Array.isArray(disk.render.chromeArgs) &&
+    disk.render.chromeArgs.length > 0;
+  const envChromeArgsExplicit = env("OURNOTES_CHROME_ARGS") !== undefined;
+  if (platform === "linux" && cfg.render.gpu === true && !yamlChromeArgsExplicit && !envChromeArgsExplicit &&
+      (!Array.isArray(cfg.render.chromeArgs) || cfg.render.chromeArgs.length === 0)) {
+    const profileRaw = String(env("OURNOTES_GPU_PROFILE", "OURNOTES_GPU_MODE") || "").trim().toLowerCase();
+    cfg.render.chromeArgs = profileRaw === "nvidia" ? [...LINUX_NVIDIA_CHROME_ARGS] : [...LINUX_INTEL_CHROME_ARGS];
+  }
   set(cfg.render, "chrome", env("OURNOTES_CHROME"));
   set(cfg.render, "core", env("OURNOTES_CORE"));
   if (env("OURNOTES_QUEUE_CONCURRENCY") !== undefined) {

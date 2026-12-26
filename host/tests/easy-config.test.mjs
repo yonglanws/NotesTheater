@@ -94,6 +94,79 @@ test("GPU profile presets apply platform-appropriate defaults and yield to expli
   });
 });
 
+test("Linux render.gpu=true with empty or omitted chromeArgs (wizard YAML) gets default Vulkan args unless explicit", async () => {
+  const cleanEnv = {
+    OURNOTES_GPU_PROFILE: undefined,
+    OURNOTES_GPU_MODE: undefined,
+    OURNOTES_CHROME_ARGS: undefined,
+    OURNOTES_RENDER_GPU: undefined,
+    OURNOTES_FFMPEG_ENCODER: undefined,
+    OURNOTES_VIDEO_ENCODER: undefined,
+  };
+  const baseCfg = {
+    gpu: "cpu", memory: "standard", preset: "standard", fps: 30,
+    llmUrl: "https://api.openai.com/v1", llmModel: "gpt-4.1-mini", llmKey: "",
+    pipeline: "staged", tts: "none", ttsUrl: "", cloudOnly: true, bgmVolume: 0.7, apiKey: "",
+  };
+
+  await withEnv(cleanEnv, () => {
+    // 1) Wizard nvidia YAML (render.gpu: true, chromeArgs: []) without profile env -> general ANGLE Vulkan defaults.
+    const wizardNvidiaFile = path.join(tmpDir(), "wizard-nvidia.yaml");
+    fs.writeFileSync(wizardNvidiaFile, buildConfigYaml({ ...baseCfg, gpu: "nvidia" }));
+    let cfg = loadConfig({ file: wizardNvidiaFile, platform: "linux", logger: quietLogger() });
+    assert.equal(cfg.render.gpu, true);
+    assert.deepEqual(cfg.render.chromeArgs, ["--use-gl=angle", "--use-angle=vulkan", "--enable-features=Vulkan"]);
+
+    // Same YAML on Windows stays untouched (Linux-only Vulkan defaults).
+    cfg = loadConfig({ file: wizardNvidiaFile, platform: "win32", logger: quietLogger() });
+    assert.deepEqual(cfg.render.chromeArgs, []);
+
+    // 2) Hand-written YAML render.gpu: true + chromeArgs omitted (and OURNOTES_RENDER_GPU=true with profile nvidia).
+    const minimalFile = path.join(tmpDir(), "minimal-gpu.yaml");
+    fs.writeFileSync(minimalFile, "render:\n  gpu: true\n");
+    cfg = loadConfig({ file: minimalFile, platform: "linux", logger: quietLogger() });
+    assert.deepEqual(cfg.render.chromeArgs, ["--use-gl=angle", "--use-angle=vulkan", "--enable-features=Vulkan"]);
+
+    // 3) Explicit non-empty YAML chromeArgs always win over defaults.
+    const explicitFile = path.join(tmpDir(), "explicit-gpu.yaml");
+    fs.writeFileSync(explicitFile, 'render:\n  gpu: true\n  chromeArgs: ["--my-custom-flag"]\n');
+    cfg = loadConfig({ file: explicitFile, platform: "linux", logger: quietLogger() });
+    assert.deepEqual(cfg.render.chromeArgs, ["--my-custom-flag"]);
+
+    // 4) Explicit OURNOTES_CHROME_ARGS env (including empty string to clear) wins over YAML defaults.
+    process.env.OURNOTES_CHROME_ARGS = "--env-custom-flag";
+    try {
+      cfg = loadConfig({ file: minimalFile, platform: "linux", logger: quietLogger() });
+      assert.deepEqual(cfg.render.chromeArgs, ["--env-custom-flag"]);
+    } finally {
+      process.env.OURNOTES_CHROME_ARGS = "";
+    }
+    try {
+      cfg = loadConfig({ file: minimalFile, platform: "linux", logger: quietLogger() });
+      assert.deepEqual(cfg.render.chromeArgs, []);
+    } finally {
+      delete process.env.OURNOTES_CHROME_ARGS;
+    }
+
+    // 5) render.gpu=false stays on default [] without flags.
+    const cpuGpuFalse = path.join(tmpDir(), "gpu-false.yaml");
+    fs.writeFileSync(cpuGpuFalse, buildConfigYaml(baseCfg));
+    cfg = loadConfig({ file: cpuGpuFalse, platform: "linux", logger: quietLogger() });
+    assert.equal(cfg.render.gpu, false);
+    assert.deepEqual(cfg.render.chromeArgs, []);
+
+    // 6) OURNOTES_RENDER_GPU=true via env (with yaml gpu false and profile nvidia) gets nvidia default args.
+    fs.writeFileSync(cpuGpuFalse, "render: { gpu: true }\n");
+    process.env.OURNOTES_GPU_PROFILE = "nvidia";
+    try {
+      cfg = loadConfig({ file: cpuGpuFalse, platform: "linux", logger: quietLogger() });
+      assert.deepEqual(cfg.render.chromeArgs, ["--use-angle=vulkan"]);
+    } finally {
+      delete process.env.OURNOTES_GPU_PROFILE;
+    }
+  });
+});
+
 test("memory profile low constrains concurrency and resolution while honoring explicit overrides", async () => {
   const file = path.join(tmpDir(), "config.yaml");
   fs.writeFileSync(file, [
