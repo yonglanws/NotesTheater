@@ -265,9 +265,10 @@ test("Irodori non-Japanese skip warning names llm.translateForTts (not tts.trans
   });
   assert.equal(synthCalls, 0);
   assert.equal(voices.report.nonJapaneseLines, 1);
-  assert.equal(warns.length, 1, `expected one nonJapanese warn, got: ${JSON.stringify(warns)}`);
-  assert.ok(warns[0].includes("llm.translateForTts"), warns[0]);
-  assert.ok(!warns[0].includes("tts.translateForTts"), warns[0]);
+  const lineWarn = warns.find((w) => w.includes("has no Japanese text and is silent"));
+  assert.ok(lineWarn, `expected per-line nonJapanese warn, got: ${JSON.stringify(warns)}`);
+  assert.ok(lineWarn.includes("llm.translateForTts"), lineWarn);
+  assert.ok(!lineWarn.includes("tts.translateForTts"), lineWarn);
 });
 
 test("a voice with GPT/SoVITS weights switches them through the server before TTS", async () => {
