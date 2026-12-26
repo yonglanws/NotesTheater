@@ -7,6 +7,8 @@ import zlib from "node:zlib";
 import { test } from "node:test";
 import { costumeLabel, costumeOf, ensureOfficialAssetBundles, SiteFormatCatalog } from "../story/siteFormat.js";
 import { addSiteVoices, bundleSiteEpisodeAssets, readSiteCatalog } from "../tools/site-story.mjs";
+import { VoiceBook, synthesizeStory } from "../tts/tts.js";
+import { isSilentTalkBeat } from "../../scripts/lib/story-author/grammar.js";
 import { quietLogger, sineWav, tmpDir } from "./helpers.mjs";
 
 const makeSite = () => {
@@ -288,6 +290,62 @@ test("addSiteVoices sets IgnoreLipSync: 1 on voiceless punctuation/ellipsis Talk
   };
   addSiteVoices({ site: dir, episode: epNoVoices, voices: null, field: "japanese" });
   assert.equal(epNoVoices.commands[0].IgnoreLipSync, 1);
+});
+
+test("thought and ignoreLipSync lines get no site voices while voiced ellipsis contract stays intact", async () => {
+  const dir = tmpDir("ournotes-site-thought-");
+  const wav = path.join(dir, "spoken.wav");
+  sineWav(wav, { seconds: 0.2, sampleRate: 24000 });
+  const beats = [
+    { kind: "say", index: 0, speaker: "a", text: "……", thought: true },
+    { kind: "say", index: 1, speaker: "a", text: "ここは默念", ignoreLipSync: true },
+    { kind: "say", index: 2, speaker: "a", text: "おはよう" },
+  ];
+  const script = { language: "ja", cast: [{ id: "a", model: "m_a", name: "灯" }], beats };
+  const catalog = { language: "ja", models: [{ id: "m_a", name: "灯" }] };
+  const config = {
+    enabled: true, provider: "irodori", baseUrl: "http://127.0.0.1:1", textLang: "ja", translateForTts: false,
+    defaultVoice: { refAudioPath: "/default.wav" }, voices: [],
+  };
+  let synthCalls = 0;
+  const client = { synthesize: async () => {
+    synthCalls++;
+    return { file: wav, sampleRate: 24000, samples: 4800, channels: 1 };
+  } };
+  const voices = await synthesizeStory({
+    script, catalog, config, client, voiceBook: new VoiceBook(config), logger: quietLogger(),
+  });
+  assert.equal(synthCalls, 1);
+  assert.equal(voices.report.thoughtSilentLines, 2);
+  assert.equal(voices.report.failedLines, 0);
+
+  const episode = {
+    sounds: {}, cuesheets: {},
+    text: {
+      custom_line_0: { japanese: "……" },
+      custom_line_1: { japanese: "ここは默念" },
+      custom_line_2: { japanese: "おはよう" },
+      custom_line_3: { japanese: "……" },
+    },
+    commands: beats.map((b) => ({
+      cmd: "Talk", AdvTextID: `custom_line_${b.index}`,
+      ...(isSilentTalkBeat(b) ? { IgnoreLipSync: 1 } : {}),
+    })).concat([{ cmd: "Talk", AdvTextID: "custom_line_3" }]),
+  };
+  // An external/pre-voiced non-thought ellipsis row (e.g. base episode voice) still keeps lip sync.
+  voices.set(3, { file: wav, sampleRate: 24000, samples: 4800, channels: 1, cueName: "base_ellipsis" });
+  addSiteVoices({ site: dir, episode, voices, field: "japanese" });
+
+  assert.equal(episode.commands[0].VoiceIDs, undefined);
+  assert.equal(episode.commands[0].voiceCues, undefined);
+  assert.equal(episode.commands[0].IgnoreLipSync, 1);
+  assert.equal(episode.commands[1].VoiceIDs, undefined);
+  assert.equal(episode.commands[1].voiceCues, undefined);
+  assert.equal(episode.commands[1].IgnoreLipSync, 1);
+  assert.deepEqual(episode.commands[2].VoiceIDs, [900002]);
+  assert.equal(episode.commands[2].IgnoreLipSync, undefined);
+  assert.ok(episode.commands[3].VoiceIDs.length > 0);
+  assert.equal(episode.commands[3].IgnoreLipSync, undefined, "voiced non-thought ellipsis keeps lip sync");
 });
 
 test("readSiteCatalog & bundleSiteEpisodeAssets pool visual assets, shaders, transitions, and shared stages", () => {

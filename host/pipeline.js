@@ -168,8 +168,10 @@ export class Pipeline {
       ...(voiceReport ? {
         voices: voiceReport.voices, fallbackLines: voiceReport.fallbackLines, silentLines: voiceReport.silentLines,
         failedLines: voiceReport.failedLines, nonJapaneseLines: voiceReport.nonJapaneseLines,
+        thoughtSilentLines: voiceReport.thoughtSilentLines,
         fallbackSpeakers: voiceReport.fallbackSpeakers, silentSpeakers: voiceReport.silentSpeakers,
         failedSpeakers: voiceReport.failedSpeakers, nonJapaneseSpeakers: voiceReport.nonJapaneseSpeakers,
+        thoughtSilentSpeakers: voiceReport.thoughtSilentSpeakers,
       } : {}),
     };
     return { voices, ttsResult, linesCount: lines.length };

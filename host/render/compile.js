@@ -61,7 +61,7 @@ export const injectVoices = ({ compiled, voices, product = null }) => {
     const row = compiled.episode.commands.find((c) => c.cmd === "Talk" && c.AdvTextID === `custom_line_${beat}`);
     if (!row) continue;
     row.VoiceIDs = [soundId];
-    if (row.TargetName) {
+    if (row.TargetName && !row.IgnoreLipSync) {
       // host extension: play the TTS voice and keep the game's timed air lip sync on the typed line
       row.Parameter1 = "airlipsync_voice";
       row.Parameter2 = "1";

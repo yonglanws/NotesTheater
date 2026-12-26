@@ -10,6 +10,7 @@ import { assertServiceHttpUrl } from "../net/urlGuard.js";
 import { extractJson } from "../ai/json.js";
 import { normalizeWav, probeWav } from "../render/ffmpeg.js";
 import { hasVoiceReference, normName } from "./voices.js";
+import { isSilentTalkBeat } from "../../scripts/lib/story-author/grammar.js";
 import {
   IRODORI_DEFAULT_SPECIAL_CFG_CAPTION,
   IRODORI_MIN_SPEAKER_CFG_SPECIAL,
@@ -692,6 +693,8 @@ export const speakingLines = (script, catalog) => {
       ttsCaption: typeof b.ttsCaption === "string" ? b.ttsCaption.trim() : "",
       ttsSpeed: typeof b.ttsSpeed === "number" && Number.isFinite(b.ttsSpeed) ? b.ttsSpeed : undefined,
       specialScene: b.specialScene === true,
+      thought: b.thought === true,
+      ...(b.ignoreLipSync !== undefined ? { ignoreLipSync: b.ignoreLipSync } : {}),
     });
   }
   return out;
@@ -704,13 +707,22 @@ export const speakingLines = (script, catalog) => {
 export const synthesizeStory = async ({ script, catalog, config, client, voiceBook, llm, signal, logger,
                                         personas = null, pairwiseAddress = null, jpExemplars = null,
                                         onProgress = () => {} }) => {
-  const lines = speakingLines(script, catalog);
+  // Inner-monologue (`thought: true`) / `ignoreLipSync` / non-spoken lines never go to TTS: they are intentional
+  // silences (counted separately from `silentLines` no-reference and `failedLines`), never sent to translation or synthesis.
+  const allLines = speakingLines(script, catalog);
+  const silentThought = allLines.filter((l) => isSilentTalkBeat(l));
+  const lines = allLines.filter((l) => !isSilentTalkBeat(l));
   const result = new Map();
   const report = {
-    lines: lines.length, voiced: 0, voices: {}, fallbackLines: 0, silentLines: 0, failedLines: 0,
-    nonJapaneseLines: 0, fallbackSpeakers: [], silentSpeakers: [], failedSpeakers: [], nonJapaneseSpeakers: [],
+    lines: allLines.length, voiced: 0, voices: {}, fallbackLines: 0, silentLines: 0, failedLines: 0,
+    nonJapaneseLines: 0, thoughtSilentLines: silentThought.length,
+    fallbackSpeakers: [], silentSpeakers: [], failedSpeakers: [], nonJapaneseSpeakers: [],
+    thoughtSilentSpeakers: [...new Set(silentThought.map((l) => l.speakerName))],
   };
   result.report = report;
+  if (report.thoughtSilentLines)
+    logger.info?.(`TTS: ${report.thoughtSilentLines} thought/inner-monologue or muted line(s) intentionally left silent: ` +
+      report.thoughtSilentSpeakers.join("、"));
   if (!lines.length || !config.enabled) {
     report.silentLines = lines.length;
     return result;

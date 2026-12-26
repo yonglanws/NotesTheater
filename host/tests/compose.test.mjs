@@ -3,6 +3,8 @@ import path from "node:path";
 import { test } from "node:test";
 import { composeWithVoices } from "../render/compile.js";
 import { StoryCatalog } from "../story/catalog.js";
+import { VoiceBook, synthesizeStory } from "../tts/tts.js";
+import { parseScript } from "../../scripts/lib/story-author/script.js";
 import { quietLogger, sineWav, tmpDir } from "./helpers.mjs";
 
 const MODEL_KEY = "Character/Live2D/g/m_a/model/m_a";
@@ -92,6 +94,55 @@ test("composeWithVoices compiles SE rows and attaches their sound parts", async 
   assert.deepEqual(result.compiled.episode.sounds[se.SeID], BASE.episode.sounds[12]);
   assert.ok(result.compiled.episode.cuesheets[6]);
   assert.equal(result.compiled.story.parts.sounds.sound_se_adv_door_knock, BASE.story.parts.sounds.sound_se_adv_door_knock);
+});
+
+test("composeWithVoices leaves thought and ignoreLipSync beats without VoiceIDs or airlipsync_voice", async () => {
+  const dir = tmpDir("ournotes-compose-thought-");
+  const wav = path.join(dir, "spoken.wav");
+  sineWav(wav, { seconds: 0.5 });
+  const rawScript = {
+    format: "ournotes.story-script/1", base: "stories/9.json", language: "en", title: "Thoughts",
+    cast: { a: { model: "m_a", name: "Ann" } },
+    beats: [
+      { scene: "garden", positions: { a: "center" } },
+      { say: "a", text: "Hello out loud." },
+      { say: "a", text: "(I knew it all along.)", thought: true },
+      { say: "a", text: "Lips stay closed.", ignoreLipSync: true },
+    ],
+  };
+  const parsed = parseScript(rawScript);
+  assert.deepEqual(parsed.errors, []);
+  const catalog = { language: "en", models: [{ id: "m_a", name: "Ann" }] };
+  const ttsConfig = {
+    enabled: true, provider: "gpt-sovits", textLang: "en", translateForTts: false, retries: 0, concurrency: 1,
+    defaultVoice: { refAudioPath: "/default.wav" },
+  };
+  let calls = 0;
+  const client = { synthesize: async () => {
+    calls++;
+    return { file: wav, sampleRate: 48000, samples: 24000, channels: 1 };
+  } };
+  const voices = await synthesizeStory({
+    script: parsed.script, catalog, config: ttsConfig, client, voiceBook: new VoiceBook(ttsConfig), logger: quietLogger(),
+  });
+  assert.equal(calls, 1);
+  assert.deepEqual([...voices.keys()], [1]);
+  assert.equal(voices.report.thoughtSilentLines, 2);
+  assert.equal(voices.report.failedLines, 0);
+
+  const result = await composeWithVoices({ catalog: makeCatalog(), script: rawScript, voices, language: "en",
+                                           font: "sans-serif" });
+  assert.deepEqual(result.errors, undefined);
+  const talks = result.compiled.episode.commands.filter((c) => c.cmd === "Talk");
+  const byTextId = (id) => talks.find((c) => c.AdvTextID === id);
+  assert.deepEqual(byTextId("custom_line_1").VoiceIDs, [900001]);
+  assert.equal(byTextId("custom_line_1").Parameter1, "airlipsync_voice");
+  assert.equal(byTextId("custom_line_1").IgnoreLipSync, undefined);
+  for (const id of ["custom_line_2", "custom_line_3"]) {
+    assert.equal(byTextId(id).IgnoreLipSync, 1, `${id} keeps mouth closed`);
+    assert.equal(byTextId(id).VoiceIDs, undefined, `${id} has no VoiceIDs`);
+    assert.notEqual(byTextId(id).Parameter1, "airlipsync_voice", `${id} has no forced airlipsync_voice`);
+  }
 });
 
 test("composeWithVoices without voices leaves the story untouched", async () => {

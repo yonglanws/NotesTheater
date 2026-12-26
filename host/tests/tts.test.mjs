@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import http from "node:http";
 import path from "node:path";
 import { test } from "node:test";
 import { buildTtsProduct, injectVoices } from "../render/compile.js";
@@ -166,6 +167,83 @@ test("synthesis reports which voice spoke, which lines fell back, and which are 
   assert.equal(silent.size, 1);
   assert.equal(silent.report.silentLines, 2);
   assert.deepEqual(silent.report.silentSpeakers, ["爱音"]);
+});
+
+test("thought and ignoreLipSync beats send zero TTS HTTP requests and report intentional silence", async () => {
+  const dir = tmpDir("ournotes-thought-tts-");
+  const wavFile = path.join(dir, "spoken.wav");
+  wav(wavFile);
+  const wavBytes = fs.readFileSync(wavFile);
+  let httpRequests = 0;
+  const server = http.createServer((req, res) => {
+    httpRequests++;
+    res.writeHead(200, { "content-type": "audio/wav" });
+    res.end(wavBytes);
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  try {
+    const baseUrl = `http://127.0.0.1:${server.address().port}`;
+    const config = {
+      enabled: true, provider: "gpt-sovits", baseUrl, textLang: "ja", promptLang: "ja", mediaType: "wav",
+      timeoutMs: 5000, concurrency: 1, retries: 0, translateForTts: false,
+      voices: [{ name: "灯", refAudioPath: "/tomori.wav" }],
+      defaultVoice: { refAudioPath: "/default.wav" },
+    };
+    const client = new GptSovitsClient(config, { logger: quietLogger() });
+    client.setCacheDir(path.join(dir, "cache"));
+    const voiceBook = new VoiceBook(config);
+    const script = {
+      language: "ja",
+      cast: [{ id: "a", model: "m_tomori", name: "灯" }],
+      beats: [
+        { kind: "say", index: 0, speaker: "a", text: "こんにちは" },
+        { kind: "say", index: 1, speaker: "a", text: "（本当は全部知っている）", thought: true },
+        { kind: "say", index: 2, speaker: "a", text: "唇は閉じたまま", ignoreLipSync: true },
+        { kind: "say", index: 3, speaker: "a", text: "声に出す独白", thought: true, ignoreLipSync: false },
+        { kind: "say", index: 4, speaker: "a", text: "……", thought: true },
+      ],
+    };
+    const catalog = { language: "ja", models: [{ id: "m_tomori", name: "高松灯" }] };
+    const voices = await synthesizeStory({
+      script, catalog, config, client, voiceBook, llm: null, logger: quietLogger(),
+    });
+    assert.equal(httpRequests, 2, "only normal spoken line and explicit ignoreLipSync:false override hit TTS HTTP");
+    assert.deepEqual([...voices.keys()].sort(), [0, 3]);
+    assert.equal(voices.report.voiced, 2);
+    assert.equal(voices.report.thoughtSilentLines, 3);
+    assert.deepEqual(voices.report.thoughtSilentSpeakers, ["灯"]);
+    assert.equal(voices.report.silentLines, 0);
+    assert.equal(voices.report.failedLines, 0);
+    assert.equal(voices.report.nonJapaneseLines, 0);
+
+    const disabled = await synthesizeStory({
+      script, catalog, config: { ...config, enabled: false }, client, voiceBook, llm: null, logger: quietLogger(),
+    });
+    assert.equal(disabled.size, 0);
+    assert.equal(disabled.report.thoughtSilentLines, 3);
+    assert.equal(disabled.report.silentLines, 2, "non-thought lines still counted as silent when TTS is off");
+    assert.equal(disabled.report.failedLines, 0);
+
+    const compiled = {
+      story: { parts: {} },
+      episode: {
+        commands: [
+          { cmd: "Talk", AdvTextID: "custom_line_1", TargetName: "a", IgnoreLipSync: 1 },
+          { cmd: "Talk", AdvTextID: "custom_line_0", TargetName: "a" },
+          { cmd: "Talk", AdvTextID: "custom_line_2", TargetName: "a", IgnoreLipSync: 1 },
+        ],
+      },
+    };
+    const withManualClosedLip = new Map(voices);
+    withManualClosedLip.set(2, voices.get(0));
+    injectVoices({ compiled, voices: withManualClosedLip });
+    assert.equal(compiled.episode.commands[0].VoiceIDs, undefined);
+    assert.equal(compiled.episode.commands[2].Parameter1, undefined,
+      "IgnoreLipSync row never gets forced airlipsync_voice even if a voice map entry is supplied");
+    assert.equal(compiled.episode.commands[1].Parameter1, "airlipsync_voice");
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
 });
 
 test("a voice with GPT/SoVITS weights switches them through the server before TTS", async () => {

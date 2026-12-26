@@ -24,7 +24,7 @@ import {
   PAN_MAX, PAN_MIN, PEDESTAL_MAX, PEDESTAL_MIN, POSITIONS, POST_EFFECT_PATTERN, ROLE_MAX, ROLE_MIN,
   SCENE_TRANSITIONS, SCRIPT_FORMAT, SHAKE_POWER_MAX, SHAKE_POWER_MIN, SIDE, SLOT_WORLD_X, STAGE_ENV_TYPES,
   TALK_WINDOWS, TILT_MAX, TILT_MIN, TRACK_MAX, TRACK_MIN, TTS_SPEED_MAX, TTS_SPEED_MIN, ZOOM_MAX, ZOOM_MIN,
-  clampTrack, closeSafeHalfWidth, easeFor, hasSpokenContent, transitionAssetName,
+  clampTrack, closeSafeHalfWidth, easeFor, hasSpokenContent, isSilentTalkBeat, transitionAssetName,
 } from "./grammar.js";
 
 export {
@@ -34,7 +34,7 @@ export {
   MUSIC_STOP, OFFICIAL_DURATION_MAX, PAN_MAX, PAN_MIN, PEDESTAL_MAX, PEDESTAL_MIN, POSITIONS, ROLE_MAX, ROLE_MIN,
   SCENE_TRANSITIONS, SCRIPT_FORMAT, SHAKE_POWER_MAX, SHAKE_POWER_MIN, SLOT_WORLD_X, STAGE_ENV_TYPES, TALK_WINDOWS,
   TILT_MAX, TILT_MIN, TRACK_MAX, TRACK_MIN, TTS_SPEED_MAX, TTS_SPEED_MIN, ZOOM_MAX, ZOOM_MIN,
-  clampTrack, closeSafeHalfWidth, easeFor, hasSpokenContent, transitionAssetName,
+  clampTrack, closeSafeHalfWidth, easeFor, hasSpokenContent, isSilentTalkBeat, transitionAssetName,
 };
 
 // The name of the position nearest `slot` that `occupied` (a set of position values) does not hold, or null when every
@@ -2424,8 +2424,7 @@ export const compileScript = (script, site, language) => {
         hostActions.push(action);
       }
       const spokenPlain = plainText(b.text);
-      const silent = b.ignoreLipSync !== false &&
-        (b.ignoreLipSync === true || b.thought === true || !hasSpokenContent(spokenPlain));
+      const silent = isSilentTalkBeat(b);
       const fields = { AdvTextID: textId(`custom_line_${b.index}`, spokenPlain) };
       if (silent) fields.IgnoreLipSync = 1;
       if (hostActions.length) fields.HostActions = hostActions;

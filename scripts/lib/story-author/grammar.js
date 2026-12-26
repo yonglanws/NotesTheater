@@ -215,6 +215,20 @@ export const easeFor = (explicitEase, duration, cmd) => {
 export const hasSpokenContent = (text) => /[\p{L}\p{N}]/u.test(text);
 
 /**
+ * True when a Talk beat must stay silent and mouth-closed: inner monologue (`thought: true`), an explicit
+ * `ignoreLipSync: true`, or text with no spoken letters/digits — unless `ignoreLipSync: false` explicitly opts out.
+ * Shared by script compilation (`IgnoreLipSync`) and TTS line selection so the two never diverge.
+ * @param {object} b
+ * @returns {boolean}
+ */
+export const isSilentTalkBeat = (b) => {
+  if (!b || typeof b !== "object") return false;
+  const text = typeof b.text === "string" ? b.text : "";
+  return b.ignoreLipSync !== false &&
+    (b.ignoreLipSync === true || b.thought === true || !hasSpokenContent(text));
+};
+
+/**
  * Normalize a rule transition identifier ("0001" -> "adv_transition_0001/adv_transition_0001").
  * @param {string|undefined} rule
  * @returns {string|undefined}
