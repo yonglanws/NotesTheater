@@ -19,8 +19,22 @@ import {
   normalizeIrodoriSpeechText,
   sanitizeIrodoriCaption,
 } from "./irodoriControl.js";
+import {
+  V5_MF_TRANSLATE_RULES,
+  isIrodoriV5,
+  isIrodoriV5Mf,
+  isNonVerbalV5Input,
+  pickNonVerbalCueV5,
+  resolveV5StyleCaption,
+  sanitizeV5TaggedText,
+} from "./irodoriV5.js";
 
-export { capSpecialScenes, clampIrodoriSpeed, normalizeIrodoriSpeechText, sanitizeIrodoriCaption };
+export {
+  capSpecialScenes,
+  clampIrodoriSpeed,
+  normalizeIrodoriSpeechText,
+  sanitizeIrodoriCaption,
+};
 
 const sha256 = (s) => crypto.createHash("sha256").update(s).digest("hex");
 
@@ -33,11 +47,19 @@ const langBase = (code) => {
   return c;
 };
 
-const sleep = (ms, signal) => new Promise((resolve, reject) => {
-  if (signal?.aborted) return reject(signal.reason || new Error("aborted"));
-  const t = setTimeout(resolve, ms);
-  signal?.addEventListener("abort", () => { clearTimeout(t); reject(signal.reason || new Error("aborted")); }, { once: true });
-});
+const sleep = (ms, signal) =>
+  new Promise((resolve, reject) => {
+    if (signal?.aborted) return reject(signal.reason || new Error("aborted"));
+    const t = setTimeout(resolve, ms);
+    signal?.addEventListener(
+      "abort",
+      () => {
+        clearTimeout(t);
+        reject(signal.reason || new Error("aborted"));
+      },
+      { once: true },
+    );
+  });
 
 export class TTSError extends Error {
   constructor(message, { status = null, retryable = false } = {}) {
@@ -49,14 +71,19 @@ export class TTSError extends Error {
   }
 }
 
-const namesOf = (c) => [c?.name, ...(Array.isArray(c?.aliases) ? c.aliases : [])]
-  .map(normName).filter(Boolean);
+const namesOf = (c) =>
+  [c?.name, ...(Array.isArray(c?.aliases) ? c.aliases : [])]
+    .map(normName)
+    .filter(Boolean);
 
 export class VoiceBook {
   constructor(config) {
     this.config = config;
-    this.voices = (config.voices || []).map((c) => ({ ...c, aliases: [...(c.aliases || [])],
-                                                       emotions: [...(c.emotions || [])] }));
+    this.voices = (config.voices || []).map((c) => ({
+      ...c,
+      aliases: [...(c.aliases || [])],
+      emotions: [...(c.emotions || [])],
+    }));
   }
 
   // exact name or alias, then a containment match either way (full name / short name). Spaces and half/full-width
@@ -67,7 +94,9 @@ export class VoiceBook {
       if (!n) continue;
       const exact = this.voices.find((c) => namesOf(c).includes(n));
       if (exact) return exact;
-      const near = this.voices.find((c) => namesOf(c).some((cn) => cn && (cn.includes(n) || n.includes(cn))));
+      const near = this.voices.find((c) =>
+        namesOf(c).some((cn) => cn && (cn.includes(n) || n.includes(cn))),
+      );
       if (near) return near;
     }
     return null;
@@ -78,14 +107,23 @@ export class VoiceBook {
     const v = this.voiceFor(...names);
     const labels = [
       ...((v && v.emotions) || []).map((e) => e && e.label),
-      ...((this.config.emotion && this.config.emotion.presets) || []).map((e) => e && e.label),
+      ...((this.config.emotion && this.config.emotion.presets) || []).map(
+        (e) => e && e.label,
+      ),
       ...((this.config.emotion && this.config.emotion.labels) || []),
-      ...((this.config.provider === "irodori" && this.config.irodori && this.config.irodori.emotionLabels) || []),
+      ...((this.config.provider === "irodori" &&
+        this.config.irodori &&
+        this.config.irodori.emotionLabels) ||
+        []),
     ];
-    return [...new Set(labels.map((x) => String(x || "").trim()).filter(Boolean))];
+    return [
+      ...new Set(labels.map((x) => String(x || "").trim()).filter(Boolean)),
+    ];
   }
 
-  resolve(...names) { return this.resolveFor("", names); }
+  resolve(...names) {
+    return this.resolveFor("", names);
+  }
 
   // `emotion` picks a per-character mapping first, then a global preset. A mapping may override the reference audio
   // (true emotional timbre) and/or the synthesis parameters (pacing and temperature when no reference exists).
@@ -97,58 +135,128 @@ export class VoiceBook {
     const cfg = this.config;
     const lab = String(emotion || "").trim();
     const entry = lab
-      ? ((v && v.emotions) || []).find((e) => e && String(e.label || "").trim() === lab) ||
-        ((cfg.emotion && cfg.emotion.presets) || []).find((e) => e && String(e.label || "").trim() === lab)
+      ? ((v && v.emotions) || []).find(
+          (e) => e && String(e.label || "").trim() === lab,
+        ) ||
+        ((cfg.emotion && cfg.emotion.presets) || []).find(
+          (e) => e && String(e.label || "").trim() === lab,
+        )
       : null;
     const pick = (key, fallback) => {
       const value = entry && entry[key];
-      return value !== undefined && value !== null && value !== "" ? value : fallback;
+      return value !== undefined && value !== null && value !== ""
+        ? value
+        : fallback;
     };
     const fallback = cfg.defaultVoice || {};
     const isIrodori = String(cfg.provider || "").toLowerCase() === "irodori";
     const specialScene = options?.specialScene === true;
-    const lockMode = options?.timbreLockMode !== undefined
-      ? String(options.timbreLockMode || "").toLowerCase()
-      : (cfg.irodori?.timbreLockMode !== undefined ? String(cfg.irodori.timbreLockMode || "").toLowerCase() : "");
+    const lockMode =
+      options?.timbreLockMode !== undefined
+        ? String(options.timbreLockMode || "").toLowerCase()
+        : cfg.irodori?.timbreLockMode !== undefined
+          ? String(cfg.irodori.timbreLockMode || "").toLowerCase()
+          : "";
     const lockTimbre = isIrodori && lockMode === "normal" && !specialScene;
 
     const baseRefAudioPath = v?.refAudioPath || fallback.refAudioPath || "";
     const baseRefAudioPaths = (v?.refAudioPaths || fallback.refAudioPaths || [])
-      .map((p) => String(p || "").trim()).filter(Boolean);
-    const hitRefs = (entry?.refAudioPaths || []).map((p) => String(p || "").trim()).filter(Boolean);
+      .map((p) => String(p || "").trim())
+      .filter(Boolean);
+    const hitRefs = (entry?.refAudioPaths || [])
+      .map((p) => String(p || "").trim())
+      .filter(Boolean);
 
-    const refAudioPath = lockTimbre ? baseRefAudioPath : pick("refAudioPath", baseRefAudioPath);
-    const refAudioPaths = lockTimbre ? baseRefAudioPaths : (hitRefs.length ? hitRefs : baseRefAudioPaths);
-    const loraAdapter = String(pick("loraAdapter", v?.loraAdapter || cfg.irodori?.defaultLoraAdapter || "") || "");
+    const refAudioPath = lockTimbre
+      ? baseRefAudioPath
+      : pick("refAudioPath", baseRefAudioPath);
+    const refAudioPaths = lockTimbre
+      ? baseRefAudioPaths
+      : hitRefs.length
+        ? hitRefs
+        : baseRefAudioPaths;
+    const loraAdapter = String(
+      pick(
+        "loraAdapter",
+        v?.loraAdapter || cfg.irodori?.defaultLoraAdapter || "",
+      ) || "",
+    );
 
-    const rawLineCaption = typeof options?.ttsCaption === "string" ? options.ttsCaption.trim() : "";
-    const fallbackCaption = String(pick("caption", v?.caption || v?.promptText || cfg.irodori?.defaultCaption || "") || "");
+    const rawLineCaption =
+      typeof options?.ttsCaption === "string" ? options.ttsCaption.trim() : "";
+    const fallbackCaption = String(
+      pick(
+        "caption",
+        v?.caption || v?.promptText || cfg.irodori?.defaultCaption || "",
+      ) || "",
+    );
     const sanitizedLineCaption = rawLineCaption
-      ? sanitizeIrodoriCaption(rawLineCaption, isIrodori ? { requireKanaForCjk: true } : undefined)
+      ? sanitizeIrodoriCaption(
+          rawLineCaption,
+          isIrodori ? { requireKanaForCjk: true } : undefined,
+        )
       : "";
     const caption = isIrodori
-      ? (sanitizedLineCaption || sanitizeIrodoriCaption(fallbackCaption, { requireKanaForCjk: true }))
-      : (sanitizedLineCaption || fallbackCaption);
+      ? sanitizedLineCaption ||
+        sanitizeIrodoriCaption(fallbackCaption, { requireKanaForCjk: true })
+      : sanitizedLineCaption || fallbackCaption;
 
     // `speed` is Irodori's own field; a preset's speedFactor also drives it so the existing pacing presets keep working.
-    const hasLineSpeed = options?.ttsSpeed !== undefined && options?.ttsSpeed !== null && Number.isFinite(Number(options.ttsSpeed));
+    const hasLineSpeed =
+      options?.ttsSpeed !== undefined &&
+      options?.ttsSpeed !== null &&
+      Number.isFinite(Number(options.ttsSpeed));
     const rawSpeed = hasLineSpeed
       ? Number(options.ttsSpeed)
-      : Number(pick("speed", pick("speedFactor", v?.speed ?? v?.speedFactor ?? cfg.speedFactor ?? 1)));
-    const shouldClampSpeed = isIrodori && (hasLineSpeed || lockMode === "normal" || specialScene);
-    const speed = shouldClampSpeed ? (clampIrodoriSpeed(rawSpeed, { specialScene }) ?? 1) : rawSpeed;
+      : Number(
+          pick(
+            "speed",
+            pick(
+              "speedFactor",
+              v?.speed ?? v?.speedFactor ?? cfg.speedFactor ?? 1,
+            ),
+          ),
+        );
+    const shouldClampSpeed =
+      isIrodori && (hasLineSpeed || lockMode === "normal" || specialScene);
+    const speed = shouldClampSpeed
+      ? (clampIrodoriSpeed(rawSpeed, { specialScene }) ?? 1)
+      : rawSpeed;
 
     const numSteps = Number(pick("numSteps", v?.numSteps ?? 0));
-    const promptText = pick("promptText", v?.promptText || fallback.promptText || "");
-    const promptLang = pick("promptLang", v?.promptLang || fallback.promptLang || cfg.promptLang || "ja");
-    const speedFactor = Number(pick("speedFactor", v?.speedFactor ?? speed ?? 1));
-    const temperature = Number(pick("temperature", v?.temperature ?? cfg.temperature ?? 1));
+    const promptText = pick(
+      "promptText",
+      v?.promptText || fallback.promptText || "",
+    );
+    const promptLang = pick(
+      "promptLang",
+      v?.promptLang || fallback.promptLang || cfg.promptLang || "ja",
+    );
+    const speedFactor = Number(
+      pick("speedFactor", v?.speedFactor ?? speed ?? 1),
+    );
+    const temperature = Number(
+      pick("temperature", v?.temperature ?? cfg.temperature ?? 1),
+    );
     const topK = Number(pick("topK", v?.topK ?? cfg.topK ?? 5));
     const topP = Number(pick("topP", v?.topP ?? cfg.topP ?? 1));
-    const repetitionPenalty = Number(pick("repetitionPenalty", v?.repetitionPenalty ?? cfg.repetitionPenalty ?? 1.35));
-    const fragmentInterval = Number(pick("fragmentInterval", v?.fragmentInterval ?? cfg.fragmentInterval ?? 0.3));
+    const repetitionPenalty = Number(
+      pick(
+        "repetitionPenalty",
+        v?.repetitionPenalty ?? cfg.repetitionPenalty ?? 1.35,
+      ),
+    );
+    const fragmentInterval = Number(
+      pick(
+        "fragmentInterval",
+        v?.fragmentInterval ?? cfg.fragmentInterval ?? 0.3,
+      ),
+    );
     const gptWeightsPath = pick("gptWeightsPath", v?.gptWeightsPath || "");
-    const sovitsWeightsPath = pick("sovitsWeightsPath", v?.sovitsWeightsPath || "");
+    const sovitsWeightsPath = pick(
+      "sovitsWeightsPath",
+      v?.sovitsWeightsPath || "",
+    );
     const cfgScaleCaption = pick("cfgScaleCaption", v?.cfgScaleCaption);
     const cfgScaleSpeaker = pick("cfgScaleSpeaker", v?.cfgScaleSpeaker);
     const speakerKvScale = v?.speakerKvScale;
@@ -182,11 +290,12 @@ export class VoiceBook {
       ...(Number.isFinite(speakerKvScale) ? { speakerKvScale } : {}),
       ...(Number.isFinite(speakerKvMinT) ? { speakerKvMinT } : {}),
       ...(Number.isInteger(speakerKvMaxLayers) ? { speakerKvMaxLayers } : {}),
-      key: `${v?.name || "default"}|${lab}|${specialScene ? "special" : "normal"}|${refAudioPath}|${refAudioPaths.join(",")}|` +
-           `${loraAdapter}|${caption}|${speed}|${numSteps}|${promptText}|${promptLang}|` +
-           `${gptWeightsPath}|${sovitsWeightsPath}|${speedFactor}|${temperature}|${topK}|${topP}|${repetitionPenalty}|` +
-           `${fragmentInterval}|${cfgScaleCaption ?? ""}|${cfgScaleSpeaker ?? ""}|${speakerKvScale ?? ""}|` +
-           `${speakerKvMinT ?? ""}|${speakerKvMaxLayers ?? ""}`,
+      key:
+        `${v?.name || "default"}|${lab}|${specialScene ? "special" : "normal"}|${refAudioPath}|${refAudioPaths.join(",")}|` +
+        `${loraAdapter}|${caption}|${speed}|${numSteps}|${promptText}|${promptLang}|` +
+        `${gptWeightsPath}|${sovitsWeightsPath}|${speedFactor}|${temperature}|${topK}|${topP}|${repetitionPenalty}|` +
+        `${fragmentInterval}|${cfgScaleCaption ?? ""}|${cfgScaleSpeaker ?? ""}|${speakerKvScale ?? ""}|` +
+        `${speakerKvMinT ?? ""}|${speakerKvMaxLayers ?? ""}`,
     };
   }
 }
@@ -197,12 +306,26 @@ export const ttsAvailable = (config) => !!(config.enabled && config.baseUrl);
 // sent; the caller skips it (or fails when tts.required is set). Kanji-only lines such as 「了解」 are valid
 // Japanese, so the check accepts CJK ideographs too; the source-language guard in synthesizeStory still keeps
 // untranslated Chinese out of Irodori.
-export const hasKana = (text) => /[\u3040-\u30ff\u31f0-\u31ff]/.test(String(text || ""));
-export const isJapaneseSpeechText = (text) => hasKana(text) || /[\u3400-\u9fff]/.test(String(text || ""));
+export const hasKana = (text) =>
+  /[\u3040-\u30ff\u31f0-\u31ff]/.test(String(text || ""));
+export const isJapaneseSpeechText = (text) =>
+  hasKana(text) || /[\u3400-\u9fff]/.test(String(text || ""));
+
+const normalizeV5SpeechInput = (text, { caption = "", emotion = "" } = {}) =>
+  sanitizeV5TaggedText(
+    isNonVerbalV5Input(text)
+      ? pickNonVerbalCueV5(text, caption, emotion)
+      : text,
+    { emotion },
+  );
 
 const cachedAudio = (cacheDir, key) => {
   const file = path.join(cacheDir, `${key}.wav`);
-  try { return { file, ...probeWav(file) }; } catch { return null; }
+  try {
+    return { file, ...probeWav(file) };
+  } catch {
+    return null;
+  }
 };
 
 // Both providers return WAV in practice; anything else (mp3/ogg from Irodori) is normalized through ffmpeg.
@@ -211,37 +334,55 @@ const storeAudio = async (cacheDir, key, raw, signal) => {
   const tmp = path.join(cacheDir, `${key}.raw`);
   const norm = path.join(cacheDir, `${key}.norm.wav`);
   fs.writeFileSync(tmp, raw);
-  const looksWav = raw.length > 12 && raw.toString("latin1", 0, 4) === "RIFF" &&
+  const looksWav =
+    raw.length > 12 &&
+    raw.toString("latin1", 0, 4) === "RIFF" &&
     raw.toString("latin1", 8, 12) === "WAVE";
   try {
     if (looksWav) fs.renameSync(tmp, wav);
     else {
       // Normalize to a side file and rename only on success: a killed ffmpeg must not leave a header-only .wav
       // that the next run mistakes for a cache hit.
-      await normalizeWav({ input: tmp, output: norm, sampleRate: 48000, signal });
+      await normalizeWav({
+        input: tmp,
+        output: norm,
+        sampleRate: 48000,
+        signal,
+      });
       fs.renameSync(norm, wav);
     }
   } finally {
     for (const file of [tmp, norm]) {
-      try { if (fs.existsSync(file)) fs.unlinkSync(file); } catch { /* gone */ }
+      try {
+        if (fs.existsSync(file)) fs.unlinkSync(file);
+      } catch {
+        /* gone */
+      }
     }
   }
   return { file: wav, ...probeWav(wav) };
 };
 
 export class GptSovitsClient {
-  constructor(config, { apiKey = "", logger = console, allowPrivate = true } = {}) {
+  constructor(
+    config,
+    { apiKey = "", logger = console, allowPrivate = true } = {},
+  ) {
     this.config = config;
     this.apiKey = apiKey;
     this.logger = logger;
     this.base = String(config.baseUrl || "").replace(/\/+$/, "");
-    if (this.base) assertServiceHttpUrl(this.base, { allowPrivate, what: "tts.baseUrl" });
+    if (this.base)
+      assertServiceHttpUrl(this.base, { allowPrivate, what: "tts.baseUrl" });
     this.cacheDir = "";
     this._inflight = new Map();
     this._weightsKey = "";
   }
 
-  setCacheDir(dir) { this.cacheDir = dir; fs.mkdirSync(dir, { recursive: true }); }
+  setCacheDir(dir) {
+    this.cacheDir = dir;
+    fs.mkdirSync(dir, { recursive: true });
+  }
 
   requestBody(text, voice, textLang = null) {
     const c = this.config;
@@ -252,13 +393,27 @@ export class GptSovitsClient {
       ref_audio_path: voice.refAudioPath,
       aux_ref_audio_paths: [],
       prompt_text: voice.promptText || "",
-      prompt_lang: String(voice.promptLang || c.promptLang || "ja").toLowerCase(),
-      top_k: Number(voice.topK ?? c.topK ?? 5), top_p: Number(voice.topP ?? c.topP ?? 1),
+      prompt_lang: String(
+        voice.promptLang || c.promptLang || "ja",
+      ).toLowerCase(),
+      top_k: Number(voice.topK ?? c.topK ?? 5),
+      top_p: Number(voice.topP ?? c.topP ?? 1),
       temperature: Number(voice.temperature ?? c.temperature ?? 1),
-      text_split_method: "cut5", batch_size: 1, batch_threshold: 0.75, split_bucket: true,
-      speed_factor: Number(voice.speedFactor ?? c.speedFactor ?? 1), fragment_interval: Number(voice.fragmentInterval ?? c.fragmentInterval ?? 0.3), seed: -1,
-      media_type: c.mediaType || "wav", streaming_mode: false, parallel_infer: true,
-      repetition_penalty: Number(voice.repetitionPenalty ?? c.repetitionPenalty ?? 1.35),
+      text_split_method: "cut5",
+      batch_size: 1,
+      batch_threshold: 0.75,
+      split_bucket: true,
+      speed_factor: Number(voice.speedFactor ?? c.speedFactor ?? 1),
+      fragment_interval: Number(
+        voice.fragmentInterval ?? c.fragmentInterval ?? 0.3,
+      ),
+      seed: -1,
+      media_type: c.mediaType || "wav",
+      streaming_mode: false,
+      parallel_infer: true,
+      repetition_penalty: Number(
+        voice.repetitionPenalty ?? c.repetitionPenalty ?? 1.35,
+      ),
     };
     if (voice.gptWeightsPath) body.gpt_weights = voice.gptWeightsPath;
     if (voice.sovitsWeightsPath) body.sovits_weights = voice.sovitsWeightsPath;
@@ -267,17 +422,33 @@ export class GptSovitsClient {
 
   async synthesize(text, voice, { signal = null, textLang = null } = {}) {
     if (!this.config.enabled) throw new TTSError("TTS is disabled");
-    if (!voice.refAudioPath) throw new TTSError(`no reference audio for ${voice.name || "the default voice"}`);
+    if (!voice.refAudioPath)
+      throw new TTSError(
+        `no reference audio for ${voice.name || "the default voice"}`,
+      );
     return this._cached(text, voice, signal, textLang);
   }
 
   async _cached(text, voice, signal, textLang) {
     const c = this.config;
-    const key = sha256(JSON.stringify({ text, v: voice.key, lang: textLang || c.textLang, promptLang: voice.promptLang,
-      speed: c.speedFactor, topK: c.topK, topP: c.topP, temp: c.temperature, rep: c.repetitionPenalty,
-      media: c.mediaType }));
+    const key = sha256(
+      JSON.stringify({
+        text,
+        v: voice.key,
+        lang: textLang || c.textLang,
+        promptLang: voice.promptLang,
+        speed: c.speedFactor,
+        topK: c.topK,
+        topP: c.topP,
+        temp: c.temperature,
+        rep: c.repetitionPenalty,
+        media: c.mediaType,
+      }),
+    );
     if (this._inflight.has(key)) return this._inflight.get(key);
-    const job = this._synthesize(key, text, voice, signal, textLang).finally(() => this._inflight.delete(key));
+    const job = this._synthesize(key, text, voice, signal, textLang).finally(
+      () => this._inflight.delete(key),
+    );
     this._inflight.set(key, job);
     return job;
   }
@@ -297,26 +468,41 @@ export class GptSovitsClient {
     if (key === "|" || !key) return;
     if (this._weightsKey === key) return;
     const timeout = Math.max(1000, Number(this.config.timeoutMs || 120000));
-    for (const [endpoint, value] of [["set_gpt_weights", voice.gptWeightsPath],
-                                     ["set_sovits_weights", voice.sovitsWeightsPath]]) {
+    for (const [endpoint, value] of [
+      ["set_gpt_weights", voice.gptWeightsPath],
+      ["set_sovits_weights", voice.sovitsWeightsPath],
+    ]) {
       if (!value) continue;
       const controller = new AbortController();
-      const onAbort = () => controller.abort(signal.reason || new Error("aborted"));
+      const onAbort = () =>
+        controller.abort(signal.reason || new Error("aborted"));
       if (signal) {
         if (signal.aborted) throw signal.reason || new Error("aborted");
         signal.addEventListener("abort", onAbort, { once: true });
       }
-      const timer = setTimeout(() => controller.abort(new TTSError(`${endpoint} timed out`, { retryable: true })), timeout);
+      const timer = setTimeout(
+        () =>
+          controller.abort(
+            new TTSError(`${endpoint} timed out`, { retryable: true }),
+          ),
+        timeout,
+      );
       try {
         const url = `${this.base}/${endpoint}?weights_path=${encodeURIComponent(value)}`;
         const response = await fetch(url, { signal: controller.signal });
         const body = await response.text();
         if (!response.ok)
-          throw new TTSError(`${endpoint} failed: HTTP ${response.status} ${body.slice(0, 200)}`,
-                             { status: response.status, retryable: response.status >= 500 });
+          throw new TTSError(
+            `${endpoint} failed: HTTP ${response.status} ${body.slice(0, 200)}`,
+            { status: response.status, retryable: response.status >= 500 },
+          );
       } catch (e) {
         if (controller.signal.aborted) throw controller.signal.reason || e;
-        throw e instanceof TTSError ? e : new TTSError(`${endpoint} failed: ${e.message}`, { retryable: true });
+        throw e instanceof TTSError
+          ? e
+          : new TTSError(`${endpoint} failed: ${e.message}`, {
+              retryable: true,
+            });
       } finally {
         clearTimeout(timer);
         signal?.removeEventListener?.("abort", onAbort);
@@ -329,24 +515,40 @@ export class GptSovitsClient {
     const c = this.config;
     const timeout = Math.max(1000, Number(c.timeoutMs || 60000));
     const controller = new AbortController();
-    const onAbort = () => controller.abort(signal.reason || new Error("aborted"));
+    const onAbort = () =>
+      controller.abort(signal.reason || new Error("aborted"));
     if (signal) {
       if (signal.aborted) throw signal.reason || new Error("aborted");
       signal.addEventListener("abort", onAbort, { once: true });
     }
-    const timer = setTimeout(() => controller.abort(new TTSError(`TTS timed out after ${Math.round(timeout / 1000)} s`,
-                                                              { retryable: true })), timeout);
-    const headers = { "content-type": "application/json", accept: "audio/*,application/octet-stream" };
+    const timer = setTimeout(
+      () =>
+        controller.abort(
+          new TTSError(`TTS timed out after ${Math.round(timeout / 1000)} s`, {
+            retryable: true,
+          }),
+        ),
+      timeout,
+    );
+    const headers = {
+      "content-type": "application/json",
+      accept: "audio/*,application/octet-stream",
+    };
     if (this.apiKey) headers.authorization = `Bearer ${this.apiKey}`;
     let response, rawBuf;
     try {
-      response = await fetch(`${this.base}/tts`, { method: "POST", headers,
+      response = await fetch(`${this.base}/tts`, {
+        method: "POST",
+        headers,
         body: JSON.stringify(this.requestBody(text, voice, textLang)),
-                                                   signal: controller.signal });
+        signal: controller.signal,
+      });
       rawBuf = Buffer.from(await response.arrayBuffer());
     } catch (e) {
       if (controller.signal.aborted) throw controller.signal.reason || e;
-      throw new TTSError(`TTS connection failed: ${e.message}`, { retryable: true });
+      throw new TTSError(`TTS connection failed: ${e.message}`, {
+        retryable: true,
+      });
     } finally {
       clearTimeout(timer);
       signal?.removeEventListener?.("abort", onAbort);
@@ -354,10 +556,17 @@ export class GptSovitsClient {
     const type = response.headers.get("content-type") || "";
     if (!response.ok || type.includes("application/json")) {
       const body = rawBuf.toString("utf8").slice(0, 500);
-      const retryable = response.status === 408 || response.status === 429 || response.status >= 500;
-      throw new TTSError(`TTS HTTP ${response.status}: ${body}`, { status: response.status, retryable });
+      const retryable =
+        response.status === 408 ||
+        response.status === 429 ||
+        response.status >= 500;
+      throw new TTSError(`TTS HTTP ${response.status}: ${body}`, {
+        status: response.status,
+        retryable,
+      });
     }
-    if (!rawBuf.length) throw new TTSError("TTS returned empty audio", { retryable: true });
+    if (!rawBuf.length)
+      throw new TTSError("TTS returned empty audio", { retryable: true });
     return rawBuf;
   }
 }
@@ -365,16 +574,23 @@ export class GptSovitsClient {
 // Irodori-TTS-Server: OpenAI-compatible `POST /v1/audio/speech`. Every request names its own reference audio, LoRA
 // adapter and caption, so there is no server-side weight state and lines may run concurrently.
 export class IrodoriClient {
-  constructor(config, { apiKey = "", logger = console, allowPrivate = true } = {}) {
+  constructor(
+    config,
+    { apiKey = "", logger = console, allowPrivate = true } = {},
+  ) {
     this.config = config;
     this.apiKey = apiKey;
     this.logger = logger;
     this.base = String(config.baseUrl || "").replace(/\/+$/, "");
-    if (this.base) assertServiceHttpUrl(this.base, { allowPrivate, what: "tts.baseUrl" });
+    if (this.base)
+      assertServiceHttpUrl(this.base, { allowPrivate, what: "tts.baseUrl" });
     this.cacheDir = "";
   }
 
-  setCacheDir(dir) { this.cacheDir = dir; fs.mkdirSync(dir, { recursive: true }); }
+  setCacheDir(dir) {
+    this.cacheDir = dir;
+    fs.mkdirSync(dir, { recursive: true });
+  }
 
   // Top level is the OpenAI speech shape; inference parameters live under `irodori`. `ref_wavs` and `ref_wav` are
   // mutually exclusive (several clips win); blank values and a random seed are omitted so the server keeps its
@@ -384,14 +600,33 @@ export class IrodoriClient {
   requestBody(text, voice) {
     const d = this.config.irodori || {};
     const specialScene = voice.specialScene === true;
-    const lockMode = String(d.timbreLockMode || "").trim().toLowerCase();
+    const lockMode = String(d.timbreLockMode || "")
+      .trim()
+      .toLowerCase();
     const lockTimbre = lockMode !== "off" && !specialScene;
-    const baseRefs = (voice.baseRefAudioPaths || []).map((p) => String(p || "").trim()).filter(Boolean);
-    const activeRefs = (voice.refAudioPaths || []).map((p) => String(p || "").trim()).filter(Boolean);
+    const baseRefs = (voice.baseRefAudioPaths || [])
+      .map((p) => String(p || "").trim())
+      .filter(Boolean);
+    const activeRefs = (voice.refAudioPaths || [])
+      .map((p) => String(p || "").trim())
+      .filter(Boolean);
     const refs = lockTimbre && baseRefs.length ? baseRefs : activeRefs;
-    const singleRef = lockTimbre && voice.baseRefAudioPath ? voice.baseRefAudioPath : voice.refAudioPath;
+    const singleRef =
+      lockTimbre && voice.baseRefAudioPath
+        ? voice.baseRefAudioPath
+        : voice.refAudioPath;
 
-    const normalizedText = normalizeIrodoriSpeechText(text, { caption: voice.caption, emotion: voice.emotion });
+    const v5 = isIrodoriV5(d.variant);
+    const v5Mf = isIrodoriV5Mf(d.variant);
+    const normalizedText = v5
+      ? normalizeV5SpeechInput(text, {
+          caption: voice.caption,
+          emotion: voice.emotion,
+        })
+      : normalizeIrodoriSpeechText(text, {
+          caption: voice.caption,
+          emotion: voice.emotion,
+        });
     const body = {
       model: String(d.model || "irodori-tts"),
       input: normalizedText,
@@ -401,44 +636,165 @@ export class IrodoriClient {
     if (Number.isFinite(rawSpeed)) {
       body.speed = specialScene
         ? clampIrodoriSpeed(rawSpeed, { specialScene: true })
-        : (lockMode === "normal" ? clampIrodoriSpeed(rawSpeed, { specialScene: false }) : rawSpeed);
+        : lockMode === "normal"
+          ? clampIrodoriSpeed(rawSpeed, { specialScene: false })
+          : rawSpeed;
     }
     const irodori = {};
     if (refs.length) irodori.ref_wavs = refs;
     else if (singleRef) irodori.ref_wav = singleRef;
-    if (voice.loraAdapter) irodori.lora_adapter = voice.loraAdapter;
-    if (voice.caption) {
-      const sanitized = sanitizeIrodoriCaption(voice.caption, { requireKanaForCjk: true });
-      if (sanitized) irodori.caption = sanitized;
+    if (!v5 && voice.loraAdapter) irodori.lora_adapter = voice.loraAdapter;
+    if (v5 && d.clarityStyleEnabled === true) {
+      const baseCaption = voice.caption
+        ? sanitizeIrodoriCaption(voice.caption, { requireKanaForCjk: true })
+        : "";
+      const styleCaption = resolveV5StyleCaption(baseCaption, {
+        clarityEnabled: true,
+        defaultStyleCaption: d.defaultStyleCaption,
+      });
+      if (styleCaption) irodori.style_caption = styleCaption;
+    } else if (voice.caption) {
+      const sanitized = sanitizeIrodoriCaption(voice.caption, {
+        requireKanaForCjk: true,
+      });
+      if (sanitized) {
+        if (v5) irodori.style_caption = sanitized;
+        else irodori.caption = sanitized;
+      }
+    }
+    if (v5) {
+      const continuationWav = String(voice.continuationWav ?? "").trim();
+      const originalText = String(voice.originalText ?? "").trim();
+      if (continuationWav && originalText) {
+        irodori.continuation_wav = continuationWav;
+        irodori.original_text = originalText;
+      }
+      const numCandidates = Number(voice.numCandidates ?? d.numCandidates);
+      if (Number.isFinite(numCandidates) && numCandidates > 1) {
+        irodori.num_candidates = Math.max(2, Math.round(numCandidates));
+      }
     }
     const numSteps = Number(voice.numSteps || d.numSteps || 0);
-    if (Number.isFinite(numSteps) && numSteps > 0) irodori.num_steps = numSteps;
-
-    const cfgCaption = Number.isFinite(voice.cfgScaleCaption) ? voice.cfgScaleCaption : d.cfgScaleCaption;
-    const cfgSpeaker = Number.isFinite(voice.cfgScaleSpeaker) ? voice.cfgScaleSpeaker : d.cfgScaleSpeaker;
-    for (const [key, value] of [["cfg_scale_text", d.cfgScaleText], ["cfg_scale_caption", cfgCaption],
-                                ["cfg_scale_speaker", cfgSpeaker], ["duration_scale", d.durationScale]]) {
-      if (Number.isFinite(value)) irodori[key] = value;
-    }
-    if (specialScene) {
-      const targetSpecialCaption = Number.isFinite(d.specialSceneCfgScaleCaption)
-        ? d.specialSceneCfgScaleCaption
-        : IRODORI_DEFAULT_SPECIAL_CFG_CAPTION;
-      irodori.cfg_scale_caption = Math.max(Number(irodori.cfg_scale_caption ?? 3), targetSpecialCaption);
-      irodori.cfg_scale_speaker = Math.max(Number(irodori.cfg_scale_speaker ?? 5), IRODORI_MIN_SPEAKER_CFG_SPECIAL);
+    if (v5Mf) {
+      irodori.num_steps =
+        Number.isFinite(numSteps) && numSteps > 0 ? Math.min(4, numSteps) : 4;
+    } else if (v5) {
+      irodori.num_steps =
+        Number.isFinite(numSteps) && numSteps > 0 ? Math.min(40, numSteps) : 24;
+    } else if (Number.isFinite(numSteps) && numSteps > 0) {
+      irodori.num_steps = numSteps;
     }
 
-    const kvScale = Number.isFinite(voice.speakerKvScale) ? voice.speakerKvScale : d.speakerKvScale;
-    if (Number.isFinite(kvScale) && kvScale > 0) {
-      irodori.speaker_kv_scale = kvScale;
-      const kvMinT = Number.isFinite(voice.speakerKvMinT) ? voice.speakerKvMinT : d.speakerKvMinT;
-      if (Number.isFinite(kvMinT)) irodori.speaker_kv_min_t = kvMinT;
-      const kvMaxLayers = Number.isInteger(voice.speakerKvMaxLayers) ? voice.speakerKvMaxLayers : d.speakerKvMaxLayers;
-      if (Number.isInteger(kvMaxLayers) && kvMaxLayers > 0) irodori.speaker_kv_max_layers = kvMaxLayers;
+    if (!v5) {
+      const cfgCaption = Number.isFinite(voice.cfgScaleCaption)
+        ? voice.cfgScaleCaption
+        : d.cfgScaleCaption;
+      const cfgSpeaker = Number.isFinite(voice.cfgScaleSpeaker)
+        ? voice.cfgScaleSpeaker
+        : d.cfgScaleSpeaker;
+      for (const [key, value] of [
+        ["cfg_scale_text", d.cfgScaleText],
+        ["cfg_scale_caption", cfgCaption],
+        ["cfg_scale_speaker", cfgSpeaker],
+      ]) {
+        if (Number.isFinite(value)) irodori[key] = value;
+      }
+      if (specialScene) {
+        const targetSpecialCaption = Number.isFinite(
+          d.specialSceneCfgScaleCaption,
+        )
+          ? d.specialSceneCfgScaleCaption
+          : IRODORI_DEFAULT_SPECIAL_CFG_CAPTION;
+        irodori.cfg_scale_caption = Math.max(
+          Number(irodori.cfg_scale_caption ?? 3),
+          targetSpecialCaption,
+        );
+        irodori.cfg_scale_speaker = Math.max(
+          Number(irodori.cfg_scale_speaker ?? 5),
+          IRODORI_MIN_SPEAKER_CFG_SPECIAL,
+        );
+      }
+
+      const kvScale = Number.isFinite(voice.speakerKvScale)
+        ? voice.speakerKvScale
+        : d.speakerKvScale;
+      if (Number.isFinite(kvScale) && kvScale > 0) {
+        irodori.speaker_kv_scale = kvScale;
+        const kvMinT = Number.isFinite(voice.speakerKvMinT)
+          ? voice.speakerKvMinT
+          : d.speakerKvMinT;
+        if (Number.isFinite(kvMinT)) irodori.speaker_kv_min_t = kvMinT;
+        const kvMaxLayers = Number.isInteger(voice.speakerKvMaxLayers)
+          ? voice.speakerKvMaxLayers
+          : d.speakerKvMaxLayers;
+        if (Number.isInteger(kvMaxLayers) && kvMaxLayers > 0)
+          irodori.speaker_kv_max_layers = kvMaxLayers;
+      }
+    } else if (!v5Mf) {
+      // Non-MeanFlow v5-rf keeps full classifier-free guidance and its schedule mode (no LoRA / speaker-KV lock).
+      const cfgValue = (voiceValue, configValue, fallback) =>
+        Number.isFinite(voiceValue)
+          ? voiceValue
+          : Number.isFinite(configValue)
+            ? configValue
+            : fallback;
+      irodori.cfg_scale_text = cfgValue(voice.cfgScaleText, d.cfgScaleText, 3);
+      irodori.cfg_scale_caption = cfgValue(
+        voice.cfgScaleCaption,
+        d.cfgScaleCaption,
+        3,
+      );
+      irodori.cfg_scale_speaker = cfgValue(
+        voice.cfgScaleSpeaker,
+        d.cfgScaleSpeaker,
+        5,
+      );
+      irodori.cfg_scale_style = cfgValue(
+        voice.cfgScaleStyle,
+        d.cfgScaleStyle,
+        3,
+      );
+      const cfgTag = Number.isFinite(voice.cfgScaleTag)
+        ? voice.cfgScaleTag
+        : d.cfgScaleTag;
+      if (Number.isFinite(cfgTag)) irodori.cfg_scale_tag = cfgTag;
+      if (specialScene) {
+        const targetSpecialCaption = Number.isFinite(
+          d.specialSceneCfgScaleCaption,
+        )
+          ? d.specialSceneCfgScaleCaption
+          : IRODORI_DEFAULT_SPECIAL_CFG_CAPTION;
+        irodori.cfg_scale_caption = Math.max(
+          Number(irodori.cfg_scale_caption ?? 3),
+          targetSpecialCaption,
+        );
+        irodori.cfg_scale_speaker = Math.max(
+          Number(irodori.cfg_scale_speaker ?? 5),
+          IRODORI_MIN_SPEAKER_CFG_SPECIAL,
+        );
+      }
+      const rawScheduleMode =
+        voice.tScheduleMode ??
+        d.tScheduleMode ??
+        voice.t_schedule_mode ??
+        d.t_schedule_mode ??
+        "linear";
+      const scheduleMode = String(rawScheduleMode).trim().toLowerCase();
+      irodori.t_schedule_mode = ["linear", "sway", "nonuniform"].includes(
+        scheduleMode,
+      )
+        ? scheduleMode
+        : "linear";
     }
+    const durationScale =
+      v5 && Number.isFinite(voice.durationScale)
+        ? voice.durationScale
+        : d.durationScale;
+    if (Number.isFinite(durationScale)) irodori.duration_scale = durationScale;
 
     irodori.chunking_enabled = d.chunkingEnabled !== false;
-    if (Number.isFinite(d.chunkMinChars) && d.chunkMinChars > 0) irodori.chunk_min_chars = d.chunkMinChars;
+    if (Number.isFinite(d.chunkMinChars) && d.chunkMinChars > 0)
+      irodori.chunk_min_chars = d.chunkMinChars;
     if (Number.isInteger(d.seed) && d.seed >= 0) irodori.seed = d.seed;
     if (Object.keys(irodori).length) body.irodori = irodori;
     return body;
@@ -446,16 +802,36 @@ export class IrodoriClient {
 
   async synthesize(text, voice, { signal = null } = {}) {
     if (!this.config.enabled) throw new TTSError("TTS is disabled");
-    if (!hasVoiceReference(voice)) throw new TTSError(`no reference audio for ${voice.name || "the default voice"}`);
-    const normalizedText = normalizeIrodoriSpeechText(text, { caption: voice.caption, emotion: voice.emotion });
+    if (!hasVoiceReference(voice))
+      throw new TTSError(
+        `no reference audio for ${voice.name || "the default voice"}`,
+      );
+    const normalizedText = isIrodoriV5(this.config.irodori?.variant)
+      ? normalizeV5SpeechInput(text, {
+          caption: voice.caption,
+          emotion: voice.emotion,
+        })
+      : normalizeIrodoriSpeechText(text, {
+          caption: voice.caption,
+          emotion: voice.emotion,
+        });
     // Last line of defense; synthesizeStory checks the language first so it can skip the line and keep the report.
     if (!isJapaneseSpeechText(normalizedText))
-      throw new TTSError(`Irodori reads Japanese only; refusing "${String(normalizedText).slice(0, 30)}"`);
+      throw new TTSError(
+        `Irodori reads Japanese only; refusing "${String(normalizedText).slice(0, 30)}"`,
+      );
     return this._cached(normalizedText, voice, signal);
   }
 
   async _cached(text, voice, signal) {
-    const key = sha256(JSON.stringify({ provider: "irodori", text, voice: voice.key, irodori: this.config.irodori || {} }));
+    const key = sha256(
+      JSON.stringify({
+        provider: "irodori",
+        text,
+        voice: voice.key,
+        irodori: this.config.irodori || {},
+      }),
+    );
     // Do not merge calls from different jobs: the in-flight promise would inherit the first caller's abort signal,
     // so cancelling one job would cancel an identical line another job is waiting for. The disk cache still covers
     // repeated lines once the first synthesis completes.
@@ -473,24 +849,40 @@ export class IrodoriClient {
     const c = this.config;
     const timeout = Math.max(1000, Number(c.timeoutMs || 60000));
     const controller = new AbortController();
-    const onAbort = () => controller.abort(signal.reason || new Error("aborted"));
+    const onAbort = () =>
+      controller.abort(signal.reason || new Error("aborted"));
     if (signal) {
       if (signal.aborted) throw signal.reason || new Error("aborted");
       signal.addEventListener("abort", onAbort, { once: true });
     }
-    const timer = setTimeout(() => controller.abort(new TTSError(`TTS timed out after ${Math.round(timeout / 1000)} s`,
-                                                              { retryable: true })), timeout);
-    const headers = { "content-type": "application/json", accept: "audio/*,application/octet-stream" };
+    const timer = setTimeout(
+      () =>
+        controller.abort(
+          new TTSError(`TTS timed out after ${Math.round(timeout / 1000)} s`, {
+            retryable: true,
+          }),
+        ),
+      timeout,
+    );
+    const headers = {
+      "content-type": "application/json",
+      accept: "audio/*,application/octet-stream",
+    };
     if (this.apiKey) headers.authorization = `Bearer ${this.apiKey}`;
     let response, rawBuf;
     try {
-      response = await fetch(`${this.base}/v1/audio/speech`, { method: "POST", headers,
+      response = await fetch(`${this.base}/v1/audio/speech`, {
+        method: "POST",
+        headers,
         body: JSON.stringify(this.requestBody(text, voice)),
-                                                             signal: controller.signal });
+        signal: controller.signal,
+      });
       rawBuf = Buffer.from(await response.arrayBuffer());
     } catch (e) {
       if (controller.signal.aborted) throw controller.signal.reason || e;
-      throw new TTSError(`TTS connection failed: ${e.message}`, { retryable: true });
+      throw new TTSError(`TTS connection failed: ${e.message}`, {
+        retryable: true,
+      });
     } finally {
       clearTimeout(timer);
       signal?.removeEventListener?.("abort", onAbort);
@@ -498,68 +890,107 @@ export class IrodoriClient {
     const type = response.headers.get("content-type") || "";
     if (!response.ok || type.includes("application/json")) {
       const body = rawBuf.toString("utf8").slice(0, 500);
-      const retryable = response.status === 408 || response.status === 429 || response.status >= 500;
-      throw new TTSError(`TTS HTTP ${response.status}: ${body}`, { status: response.status, retryable });
+      const retryable =
+        response.status === 408 ||
+        response.status === 429 ||
+        response.status >= 500;
+      throw new TTSError(`TTS HTTP ${response.status}: ${body}`, {
+        status: response.status,
+        retryable,
+      });
     }
-    if (!rawBuf.length) throw new TTSError("TTS returned empty audio", { retryable: true });
+    if (!rawBuf.length)
+      throw new TTSError("TTS returned empty audio", { retryable: true });
     return rawBuf;
   }
 }
 
 // The provider switch lives here so the host, tts:check and tests construct the same client.
 export const createTtsClient = (config, options = {}) =>
-  (String(config.provider || "gpt-sovits").toLowerCase() === "irodori"
+  String(config.provider || "gpt-sovits").toLowerCase() === "irodori"
     ? new IrodoriClient(config, options)
-    : new GptSovitsClient(config, options));
+    : new GptSovitsClient(config, options);
 
 const mapLimit = async (items, limit, fn, signal) => {
   const out = new Array(items.length);
   let next = 0;
-  const workers = Array.from({ length: Math.max(1, Math.min(limit, items.length)) }, async () => {
-    for (;;) {
-      if (signal?.aborted) throw signal.reason || new Error("aborted");
-      const i = next++;
-      if (i >= items.length) return;
-      out[i] = await fn(items[i], i);
-    }
-  });
+  const workers = Array.from(
+    { length: Math.max(1, Math.min(limit, items.length)) },
+    async () => {
+      for (;;) {
+        if (signal?.aborted) throw signal.reason || new Error("aborted");
+        const i = next++;
+        if (i >= items.length) return;
+        out[i] = await fn(items[i], i);
+      }
+    },
+  );
   await Promise.all(workers);
   return out;
 };
 
 const personaHintFor = (line, personas) => {
   if (!Array.isArray(personas) || !personas.length || !line) return "";
-  const targets = [line.voiceName, line.speakerName, line.castId].map(normName).filter(Boolean);
+  const targets = [line.voiceName, line.speakerName, line.castId]
+    .map(normName)
+    .filter(Boolean);
   if (!targets.length) return "";
   const hit = personas.find((p) => {
-    const names = [p?.name, ...(Array.isArray(p?.aliases) ? p.aliases : [])].map(normName).filter(Boolean);
-    return names.some((n) => targets.some((t) => n === t || n.includes(t) || t.includes(n)));
+    const names = [p?.name, ...(Array.isArray(p?.aliases) ? p.aliases : [])]
+      .map(normName)
+      .filter(Boolean);
+    return names.some((n) =>
+      targets.some((t) => n === t || n.includes(t) || t.includes(n)),
+    );
   });
   if (!hit) return "";
-  const raw = String(hit.summary || hit.prompt || "").replace(/\s+/g, " ").trim();
+  const raw = String(hit.summary || hit.prompt || "")
+    .replace(/\s+/g, " ")
+    .trim();
   return raw ? raw.slice(0, 80) : "";
 };
 
-export const translateLines = async ({ llm, texts, lines = null, from, to, signal, logger,
-                                       provider = "", personas = null, pairwiseAddress = null, jpExemplars = null }) => {
-  const inputTexts = Array.isArray(texts) ? texts : (Array.isArray(lines) ? lines.map((l) => l.text) : []);
+export const translateLines = async ({
+  llm,
+  texts,
+  lines = null,
+  from,
+  to,
+  signal,
+  logger,
+  provider = "",
+  personas = null,
+  pairwiseAddress = null,
+  jpExemplars = null,
+  variant = "",
+}) => {
+  const inputTexts = Array.isArray(texts)
+    ? texts
+    : Array.isArray(lines)
+      ? lines.map((l) => l.text)
+      : [];
   if (!llm?.available || !inputTexts.length) return inputTexts;
   const hasContext = Array.isArray(lines) && lines.length === inputTexts.length;
-  const isIrodoriJa = String(provider || "").toLowerCase() === "irodori" && langBase(to) === "ja";
+  const isIrodoriJa =
+    String(provider || "").toLowerCase() === "irodori" && langBase(to) === "ja";
 
-  const numbered = inputTexts.map((t, i) => {
-    if (!hasContext) return `${i + 1}. ${t}`;
-    const line = lines[i] || {};
-    const speaker = line.speakerName || line.castId || "";
-    const meta = [];
-    if (line.emotion) meta.push(`emotion=${line.emotion}`);
-    if (line.ttsCaption) meta.push(`direction=${line.ttsCaption}`);
-    if (line.specialScene) meta.push("specialScene=true");
-    const hint = personaHintFor(line, personas);
-    if (hint) meta.push(`persona=${hint}`);
-    const prefix = speaker ? `[${speaker}${meta.length ? ` | ${meta.join("; ")}` : ""}] ` : "";
-    return `${i + 1}. ${prefix}${t}`;
-  }).join("\n");
+  const numbered = inputTexts
+    .map((t, i) => {
+      if (!hasContext) return `${i + 1}. ${t}`;
+      const line = lines[i] || {};
+      const speaker = line.speakerName || line.castId || "";
+      const meta = [];
+      if (line.emotion) meta.push(`emotion=${line.emotion}`);
+      if (line.ttsCaption) meta.push(`direction=${line.ttsCaption}`);
+      if (line.specialScene) meta.push("specialScene=true");
+      const hint = personaHintFor(line, personas);
+      if (hint) meta.push(`persona=${hint}`);
+      const prefix = speaker
+        ? `[${speaker}${meta.length ? ` | ${meta.join("; ")}` : ""}] `
+        : "";
+      return `${i + 1}. ${prefix}${t}`;
+    })
+    .join("\n");
 
   const rules = [
     `You are a professional voice-acting translator. Translate each numbered ${from} dialogue line into natural spoken ${to}.`,
@@ -576,14 +1007,22 @@ export const translateLines = async ({ llm, texts, lines = null, from, to, signa
       .map((a) => `- ${a.from} -> ${a.to}: ${a.ja || a.zh}`)
       .join("\n");
     if (addrRows) {
-      rules.push(`Enforce these character pairwise address / honorific anchors:\n${addrRows}`);
+      rules.push(
+        `Enforce these character pairwise address / honorific anchors:\n${addrRows}`,
+      );
     }
   }
-  if (Array.isArray(jpExemplars) && jpExemplars.length && langBase(to) === "ja") {
+  if (
+    Array.isArray(jpExemplars) &&
+    jpExemplars.length &&
+    langBase(to) === "ja"
+  ) {
     let budget = 500;
     const samples = [];
     for (const ex of jpExemplars) {
-      const s = String(typeof ex === "string" ? ex : (ex?.jpText || ex?.text || "")).trim();
+      const s = String(
+        typeof ex === "string" ? ex : ex?.jpText || ex?.text || "",
+      ).trim();
       if (!s) continue;
       if (samples.length && s.length > budget) break;
       samples.push(s.slice(0, budget));
@@ -591,10 +1030,14 @@ export const translateLines = async ({ llm, texts, lines = null, from, to, signa
       if (samples.length >= 2 || budget <= 60) break;
     }
     if (samples.length) {
-      rules.push(`Official Japanese voice-register reference (for pronouns/cadence only; never copy lines):\n${samples.join("\n---\n")}`);
+      rules.push(
+        `Official Japanese voice-register reference (for pronouns/cadence only; never copy lines):\n${samples.join("\n---\n")}`,
+      );
     }
   }
-  if (isIrodoriJa) {
+  if (isIrodoriV5(variant)) {
+    rules.push(V5_MF_TRANSLATE_RULES);
+  } else if (isIrodoriJa) {
     rules.push(
       "Output natural Japanese acting text suitable for Irodori-TTS. Optionally place 0-1 curated inline emoji at a natural clause boundary when it genuinely enhances vocal acting: 🤭 (chuckle), 😮‍💨 (sigh), 😮 (gasp), 🌬️ (panting), 😭 (sob), 🥺 (trembling), 😰 (flustered), 😆 (joy), 😊 (warm), 😠 (angry), 😲 (surprised), 🫣 (shy), 😌 (relieved), 😏 (teasing), 🫶 (gentle), ⏸️ (pause), 👂 (whisper). NEVER use ASMR emojis (🥵, 👅, 💋, 😴, 🥤, 🥴, 👃).",
       "NEVER output bare punctuation or a lone sokuon (e.g. ……っ, ……！, …………っ！！) — convert pure non-verbal gasps/sighs/sobs/panting into natural vocal cues such as 😮 あっ……, 😮‍💨 ふぅ……, 😭 うっ……, or 🌬️ はっ…….",
@@ -603,15 +1046,28 @@ export const translateLines = async ({ llm, texts, lines = null, from, to, signa
   const system = rules.join("\n");
 
   try {
-    const answer = await llm.json([{ role: "system", content: system }, { role: "user", content: numbered }],
-                                  { signal, label: "tts-translate", temperature: 0.25 });
+    const answer = await llm.json(
+      [
+        { role: "system", content: system },
+        { role: "user", content: numbered },
+      ],
+      { signal, label: "tts-translate", temperature: 0.25 },
+    );
     const arr = extractJson(answer.content);
-    if (Array.isArray(arr) && arr.length === inputTexts.length && arr.every((x) => typeof x === "string" && x.trim()))
+    if (
+      Array.isArray(arr) &&
+      arr.length === inputTexts.length &&
+      arr.every((x) => typeof x === "string" && x.trim())
+    )
       return arr.map((x) => x.trim());
-    logger?.warn?.(`TTS translation returned ${Array.isArray(arr) ? arr.length : "no"} lines for ${inputTexts.length}; using the original text`);
+    logger?.warn?.(
+      `TTS translation returned ${Array.isArray(arr) ? arr.length : "no"} lines for ${inputTexts.length}; using the original text`,
+    );
   } catch (e) {
     if (signal?.aborted) throw signal.reason || e;
-    logger?.warn?.(`TTS translation failed, using the original text: ${e.message}`);
+    logger?.warn?.(
+      `TTS translation failed, using the original text: ${e.message}`,
+    );
   }
   return inputTexts;
 };
@@ -622,27 +1078,48 @@ const judgeEmotions = async ({ llm, lines, labels, signal, logger }) => {
   const empty = lines.map(() => "");
   if (!llm?.available || !labels.length || !lines.length) return empty;
   const list = labels.map((x) => `- ${x}`).join("\n");
-  const numbered = lines.map((l, i) => `${i + 1}. ${l.speakerName || l.castId}：${String(l.text).replace(/\n/g, " ")}`).join("\n");
+  const numbered = lines
+    .map(
+      (l, i) =>
+        `${i + 1}. ${l.speakerName || l.castId}：${String(l.text).replace(/\n/g, " ")}`,
+    )
+    .join("\n");
   const system = [
     "你是配音情绪标注员。请结合整段对话的上下文与情绪走向，为每一句台词挑选最合适的语气标签。",
-    "只能从下面的标签中选：", list,
+    "只能从下面的标签中选：",
+    list,
     "情绪平淡、普通陈述时，选列表里最接近“平静”的标签，不要过度表演。",
     "注意同一角色相邻台词的情绪连贯性：若语境没有明显转折，同一角色的连续台词应保持相近语气，避免无故单句跳变导致音色断裂。",
     '只输出一个 JSON 对象：{"emotions":["标签1","标签2",...]}，数量必须与台词条数一致。',
   ].join("\n");
   try {
-    const answer = await llm.json([{ role: "system", content: system }, { role: "user", content: numbered }],
-                                  { signal, label: "tts-emotion", temperature: 0.2 });
+    const answer = await llm.json(
+      [
+        { role: "system", content: system },
+        { role: "user", content: numbered },
+      ],
+      { signal, label: "tts-emotion", temperature: 0.2 },
+    );
     const data = extractJson(answer.content);
-    const arr = Array.isArray(data) ? data : data && Array.isArray(data.emotions) ? data.emotions : null;
+    const arr = Array.isArray(data)
+      ? data
+      : data && Array.isArray(data.emotions)
+        ? data.emotions
+        : null;
     if (!arr || arr.length !== lines.length) {
-      logger.warn?.(`TTS emotion: expected ${lines.length} labels, got ${arr ? arr.length : "none"}; using normal voices`);
+      logger.warn?.(
+        `TTS emotion: expected ${lines.length} labels, got ${arr ? arr.length : "none"}; using normal voices`,
+      );
       return empty;
     }
-    return arr.map((x) => (typeof x === "string" && labels.includes(x.trim()) ? x.trim() : ""));
+    return arr.map((x) =>
+      typeof x === "string" && labels.includes(x.trim()) ? x.trim() : "",
+    );
   } catch (e) {
     if (signal?.aborted) throw signal.reason || e;
-    logger.warn?.(`TTS emotion judge failed, using normal voices: ${e.message}`);
+    logger.warn?.(
+      `TTS emotion judge failed, using normal voices: ${e.message}`,
+    );
     return empty;
   }
 };
@@ -653,21 +1130,32 @@ const SHARP_EMOTION_RE = /[!！?？]/;
 // and sustained multi-line emotional shifts.
 export const smoothEmotions = (lines, emotions, { voiceBook } = {}) => {
   const out = Array.isArray(emotions) ? emotions.slice() : [];
-  if (!Array.isArray(lines) || out.length !== lines.length || lines.length < 3) return out;
-  const speakerKey = (l) => String(l?.castId || l?.voiceName || l?.speakerName || "");
+  if (!Array.isArray(lines) || out.length !== lines.length || lines.length < 3)
+    return out;
+  const speakerKey = (l) =>
+    String(l?.castId || l?.voiceName || l?.speakerName || "");
   const supportsLabel = (l, label) => {
     if (!label || !voiceBook?.labelsFor) return true;
-    return voiceBook.labelsFor(l.voiceName, l.speakerName, l.castId).includes(label);
+    return voiceBook
+      .labelsFor(l.voiceName, l.speakerName, l.castId)
+      .includes(label);
   };
   for (let i = 0; i < lines.length; i++) {
     const key = speakerKey(lines[i]);
     if (!key) continue;
-    let prev = -1, next = -1;
+    let prev = -1,
+      next = -1;
     for (let j = i - 1; j >= 0 && i - j <= 3; j--) {
-      if (speakerKey(lines[j]) === key) { prev = j; break; }
+      if (speakerKey(lines[j]) === key) {
+        prev = j;
+        break;
+      }
     }
     for (let j = i + 1; j < lines.length && j - i <= 3; j++) {
-      if (speakerKey(lines[j]) === key) { next = j; break; }
+      if (speakerKey(lines[j]) === key) {
+        next = j;
+        break;
+      }
     }
     if (prev < 0 || next < 0) continue;
     const anchor = out[prev];
@@ -689,15 +1177,24 @@ export const speakingLines = (script, catalog) => {
     if (!c) continue;
     const m = models.get(c.model);
     out.push({
-      beat: b.index, castId: c.id, speakerName: c.name, text: b.text, modelId: c.model,
+      beat: b.index,
+      castId: c.id,
+      speakerName: c.name,
+      text: b.text,
+      modelId: c.model,
       voiceName: m?.name || c.name,
       emotion: typeof b.emotion === "string" ? b.emotion.trim() : "",
       ttsText: typeof b.ttsText === "string" ? b.ttsText.trim() : "",
       ttsCaption: typeof b.ttsCaption === "string" ? b.ttsCaption.trim() : "",
-      ttsSpeed: typeof b.ttsSpeed === "number" && Number.isFinite(b.ttsSpeed) ? b.ttsSpeed : undefined,
+      ttsSpeed:
+        typeof b.ttsSpeed === "number" && Number.isFinite(b.ttsSpeed)
+          ? b.ttsSpeed
+          : undefined,
       specialScene: b.specialScene === true,
       thought: b.thought === true,
-      ...(b.ignoreLipSync !== undefined ? { ignoreLipSync: b.ignoreLipSync } : {}),
+      ...(b.ignoreLipSync !== undefined
+        ? { ignoreLipSync: b.ignoreLipSync }
+        : {}),
     });
   }
   return out;
@@ -707,25 +1204,61 @@ export const speakingLines = (script, catalog) => {
 // The returned Map also carries `report`: how many lines used a named voice, how many fell back to the default voice,
 // and which speakers were left silent. That is what makes a missing reference audio visible in the API result instead
 // of only in a log line.
-export const synthesizeStory = async ({ script, catalog, config, client, voiceBook, llm, signal, logger,
-                                        personas = null, pairwiseAddress = null, jpExemplars = null,
-                                        onProgress = () => {} }) => {
+export const synthesizeStory = async ({
+  script,
+  catalog,
+  config,
+  client,
+  voiceBook,
+  llm,
+  signal,
+  logger,
+  personas = null,
+  pairwiseAddress = null,
+  jpExemplars = null,
+  onProgress = () => {},
+}) => {
   // Inner-monologue (`thought: true`) / `ignoreLipSync` / non-spoken lines never go to TTS: they are intentional
   // silences (counted separately from `silentLines` no-reference and `failedLines`), never sent to translation or synthesis.
+  // v5 explicitly turns non-verbal punctuation/sokuon into English-tagged vocal cues unless speech was opted out of.
+  const v5Irodori =
+    String(config.provider || "gpt-sovits").toLowerCase() === "irodori" &&
+    isIrodoriV5(config.irodori?.variant);
+  const silentTalk = (l) =>
+    isSilentTalkBeat(l) &&
+    !(
+      v5Irodori &&
+      l.ignoreLipSync !== true &&
+      !l.thought &&
+      isNonVerbalV5Input(l.ttsText || l.text)
+    );
   const allLines = speakingLines(script, catalog);
-  const silentThought = allLines.filter((l) => isSilentTalkBeat(l));
-  const lines = allLines.filter((l) => !isSilentTalkBeat(l));
+  const silentThought = allLines.filter(silentTalk);
+  const lines = allLines.filter((l) => !silentTalk(l));
   const result = new Map();
   const report = {
-    lines: allLines.length, voiced: 0, voices: {}, fallbackLines: 0, silentLines: 0, failedLines: 0,
-    nonJapaneseLines: 0, thoughtSilentLines: silentThought.length,
-    fallbackSpeakers: [], silentSpeakers: [], failedSpeakers: [], nonJapaneseSpeakers: [],
-    thoughtSilentSpeakers: [...new Set(silentThought.map((l) => l.speakerName))],
+    lines: allLines.length,
+    voiced: 0,
+    voices: {},
+    fallbackLines: 0,
+    silentLines: 0,
+    failedLines: 0,
+    nonJapaneseLines: 0,
+    thoughtSilentLines: silentThought.length,
+    fallbackSpeakers: [],
+    silentSpeakers: [],
+    failedSpeakers: [],
+    nonJapaneseSpeakers: [],
+    thoughtSilentSpeakers: [
+      ...new Set(silentThought.map((l) => l.speakerName)),
+    ],
   };
   result.report = report;
   if (report.thoughtSilentLines)
-    logger.info?.(`TTS: ${report.thoughtSilentLines} thought/inner-monologue or muted line(s) intentionally left silent: ` +
-      report.thoughtSilentSpeakers.join("、"));
+    logger.info?.(
+      `TTS: ${report.thoughtSilentLines} thought/inner-monologue or muted line(s) intentionally left silent: ` +
+        report.thoughtSilentSpeakers.join("、"),
+    );
   if (!lines.length || !config.enabled) {
     report.silentLines = lines.length;
     return result;
@@ -735,7 +1268,12 @@ export const synthesizeStory = async ({ script, catalog, config, client, voiceBo
   const configured = langBase(config.textLang);
   // "auto" (the default) synthesizes the story's own language; a concrete code translates the lines for that voice.
   // Irodori speaks Japanese only, so its target is always ja.
-  const to = provider === "irodori" ? "ja" : (!configured || configured === "auto" ? from : configured);
+  const to =
+    provider === "irodori"
+      ? "ja"
+      : !configured || configured === "auto"
+        ? from
+        : configured;
 
   // Beat-level `ttsText` bypasses translation; only lines lacking `ttsText` are sent to context-aware `translateLines`.
   let texts = lines.map((l) => (l.ttsText || l.text).replace(/\r\n?/g, "\n"));
@@ -751,12 +1289,21 @@ export const synthesizeStory = async ({ script, catalog, config, client, voiceBo
     const subLines = needsTranslateIdx.map((i) => lines[i]);
     const subTexts = needsTranslateIdx.map((i) => texts[i]);
     const outTexts = await translateLines({
-      llm, texts: subTexts, lines: subLines, from, to, signal, logger, provider,
+      llm,
+      texts: subTexts,
+      lines: subLines,
+      from,
+      to,
+      signal,
+      logger,
+      provider,
+      variant: config.irodori?.variant,
       personas: personas || config.personas || null,
       pairwiseAddress,
       jpExemplars,
     });
-    for (let k = 0; k < needsTranslateIdx.length; k++) texts[needsTranslateIdx[k]] = outTexts[k];
+    for (let k = 0; k < needsTranslateIdx.length; k++)
+      texts[needsTranslateIdx[k]] = outTexts[k];
     translated = true;
   }
   // A line only goes to Irodori when the story is Japanese, the beat provided Japanese ttsText, or translation ran.
@@ -766,7 +1313,13 @@ export const synthesizeStory = async ({ script, catalog, config, client, voiceBo
   let emotions = lines.map((l) => l.emotion || "");
   const hasHarnessDirection = lines.some((l) => l.emotion || l.ttsCaption);
   if (config.emotion?.enabled && !hasHarnessDirection) {
-    const offered = [...new Set(lines.flatMap((l) => voiceBook.labelsFor(l.voiceName, l.speakerName, l.castId)))];
+    const offered = [
+      ...new Set(
+        lines.flatMap((l) =>
+          voiceBook.labelsFor(l.voiceName, l.speakerName, l.castId),
+        ),
+      ),
+    ];
     let labels = offered;
     if (provider === "irodori") {
       // Only offer labels that some voice can turn into Irodori audio. Otherwise the judge picks a global label
@@ -774,7 +1327,12 @@ export const synthesizeStory = async ({ script, catalog, config, client, voiceBo
       const usable = new Set();
       for (const voice of config.voices || []) {
         for (const entry of voice.emotions || []) {
-          if (entry && (entry.caption || entry.refAudioPath || (entry.refAudioPaths || []).length))
+          if (
+            entry &&
+            (entry.caption ||
+              entry.refAudioPath ||
+              (entry.refAudioPaths || []).length)
+          )
             usable.add(String(entry.label || "").trim());
         }
       }
@@ -799,74 +1357,113 @@ export const synthesizeStory = async ({ script, catalog, config, client, voiceBo
   const nonJapaneseSpeakers = new Set();
   // GPT-SoVITS switches GPT/SoVITS weights as global server state: do not parallelize when any voice names weights.
   // Irodori keeps no server-side state, so it always runs at the configured concurrency.
-  const switchesWeights = provider !== "irodori" &&
+  const switchesWeights =
+    provider !== "irodori" &&
     (config.voices || []).some((c) => c.gptWeightsPath || c.sovitsWeightsPath);
-  const limit = switchesWeights ? 1 : (config.concurrency || 2);
+  const limit = switchesWeights ? 1 : config.concurrency || 2;
   const timbreLockMode = config.irodori?.timbreLockMode ?? "normal";
-  await mapLimit(lines, limit, async (line, i) => {
-    if (signal?.aborted) throw signal.reason || new Error("aborted");
-    const voice = voiceBook.resolveFor(
-      emotions[i],
-      [line.voiceName, line.speakerName, line.castId],
-      {
-        ttsCaption: line.ttsCaption,
-        ttsSpeed: line.ttsSpeed,
-        specialScene: line.specialScene,
-        timbreLockMode,
-      },
-    );
-    if (!voice.matched) {
-      report.fallbackLines++;
-      fallbackSpeakers.add(line.speakerName);
-    }
-    const synthText = provider === "irodori"
-      ? normalizeIrodoriSpeechText(texts[i], { caption: line.ttsCaption || voice.caption, emotion: emotions[i] || line.emotion })
-      : texts[i];
-    // Irodori cannot read a line without Japanese text. A line that already carries kana is Japanese even inside a
-    // Chinese story (mixed lines are common); a kanji-only line is only trusted when the story is Japanese, the beat
-    // supplied `ttsText`, or the translation step produced it. Skipping is better than synthesizing Chinese phonemes;
-    // tts.required is fatal.
-    const japaneseLine = hasKana(synthText) || ((speaksJapanese || !!line.ttsText) && isJapaneseSpeechText(synthText));
-    if (provider === "irodori" && !japaneseLine) {
-      if (config.required)
-        throw new TTSError(`Irodori reads Japanese only; ${line.speakerName} line ${line.beat} has no Japanese text: ` +
-          `"${String(synthText).slice(0, 30)}"`);
-      report.nonJapaneseLines++;
-      nonJapaneseSpeakers.add(line.speakerName);
-      logger.warn?.(`TTS: Irodori reads Japanese only; ${line.speakerName} line ${line.beat} has no Japanese text ` +
-        "and is silent (enable llm.translateForTts or write the story in Japanese)");
-    } else if (!hasVoiceReference(voice)) {
-      if (config.required)
-        throw new TTSError(`no reference audio for ${line.speakerName}: set tts.defaultVoice or add a voice entry`);
-      report.silentLines++;
-      silentSpeakers.add(line.speakerName);
-    } else {
-      try {
-        const audio = await withRetry(() => client.synthesize(synthText, voice, { signal, textLang: to }), {
-          retries: config.retries ?? 1, signal,
-          onRetry: (e, attempt) => logger.warn?.(`TTS ${line.speakerName} line ${line.beat} attempt ${attempt} failed: ` +
-            `${e.message}; retrying`),
-        });
-        result.set(line.beat, {
-          file: audio.file, sampleRate: audio.sampleRate, samples: audio.samples, channels: audio.channels,
-          cueName: `tts_line_${line.beat}`, text: synthText, speakerId: line.castId, speakerName: line.speakerName,
-          voiceName: voice.name || "default", emotion: voice.emotion || "",
-          ...(voice.caption ? { ttsCaption: voice.caption } : {}),
-          ...(voice.specialScene ? { specialScene: true } : {}),
-        });
-        const key = voice.name || "default";
-        usage.set(key, (usage.get(key) || 0) + 1);
-      } catch (e) {
-        if (signal?.aborted) throw signal.reason || e;
-        if (config.required) throw e;
-        report.failedLines++;
-        failedSpeakers.add(line.speakerName);
-        logger.warn?.(`TTS skipped for ${line.speakerName} line ${line.beat}: ${e.message}`);
+  await mapLimit(
+    lines,
+    limit,
+    async (line, i) => {
+      if (signal?.aborted) throw signal.reason || new Error("aborted");
+      const voice = voiceBook.resolveFor(
+        emotions[i],
+        [line.voiceName, line.speakerName, line.castId],
+        {
+          ttsCaption: line.ttsCaption,
+          ttsSpeed: line.ttsSpeed,
+          specialScene: line.specialScene,
+          timbreLockMode,
+        },
+      );
+      if (!voice.matched) {
+        report.fallbackLines++;
+        fallbackSpeakers.add(line.speakerName);
       }
-    }
-    done++;
-    onProgress(done / lines.length, `TTS ${done}/${lines.length}`);
-  }, signal);
+      const synthText =
+        provider === "irodori"
+          ? v5Irodori
+            ? normalizeV5SpeechInput(texts[i], {
+                caption: line.ttsCaption || voice.caption,
+                emotion: emotions[i] || line.emotion,
+              })
+            : normalizeIrodoriSpeechText(texts[i], {
+                caption: line.ttsCaption || voice.caption,
+                emotion: emotions[i] || line.emotion,
+              })
+          : texts[i];
+      // Irodori cannot read a line without Japanese text. A line that already carries kana is Japanese even inside a
+      // Chinese story (mixed lines are common); a kanji-only line is only trusted when the story is Japanese, the beat
+      // supplied `ttsText`, or the translation step produced it. Skipping is better than synthesizing Chinese phonemes;
+      // tts.required is fatal.
+      const japaneseLine =
+        hasKana(synthText) ||
+        ((speaksJapanese || !!line.ttsText) && isJapaneseSpeechText(synthText));
+      if (provider === "irodori" && !japaneseLine) {
+        if (config.required)
+          throw new TTSError(
+            `Irodori reads Japanese only; ${line.speakerName} line ${line.beat} has no Japanese text: ` +
+              `"${String(synthText).slice(0, 30)}"`,
+          );
+        report.nonJapaneseLines++;
+        nonJapaneseSpeakers.add(line.speakerName);
+        logger.warn?.(
+          `TTS: Irodori reads Japanese only; ${line.speakerName} line ${line.beat} has no Japanese text ` +
+            "and is silent (enable llm.translateForTts or write the story in Japanese)",
+        );
+      } else if (!hasVoiceReference(voice)) {
+        if (config.required)
+          throw new TTSError(
+            `no reference audio for ${line.speakerName}: set tts.defaultVoice or add a voice entry`,
+          );
+        report.silentLines++;
+        silentSpeakers.add(line.speakerName);
+      } else {
+        try {
+          const audio = await withRetry(
+            () => client.synthesize(synthText, voice, { signal, textLang: to }),
+            {
+              retries: config.retries ?? 1,
+              signal,
+              onRetry: (e, attempt) =>
+                logger.warn?.(
+                  `TTS ${line.speakerName} line ${line.beat} attempt ${attempt} failed: ` +
+                    `${e.message}; retrying`,
+                ),
+            },
+          );
+          result.set(line.beat, {
+            file: audio.file,
+            sampleRate: audio.sampleRate,
+            samples: audio.samples,
+            channels: audio.channels,
+            cueName: `tts_line_${line.beat}`,
+            text: synthText,
+            speakerId: line.castId,
+            speakerName: line.speakerName,
+            voiceName: voice.name || "default",
+            emotion: voice.emotion || "",
+            ...(voice.caption ? { ttsCaption: voice.caption } : {}),
+            ...(voice.specialScene ? { specialScene: true } : {}),
+          });
+          const key = voice.name || "default";
+          usage.set(key, (usage.get(key) || 0) + 1);
+        } catch (e) {
+          if (signal?.aborted) throw signal.reason || e;
+          if (config.required) throw e;
+          report.failedLines++;
+          failedSpeakers.add(line.speakerName);
+          logger.warn?.(
+            `TTS skipped for ${line.speakerName} line ${line.beat}: ${e.message}`,
+          );
+        }
+      }
+      done++;
+      onProgress(done / lines.length, `TTS ${done}/${lines.length}`);
+    },
+    signal,
+  );
   report.voiced = result.size;
   report.voices = Object.fromEntries([...usage].sort((a, b) => b[1] - a[1]));
   report.fallbackSpeakers = [...fallbackSpeakers];
@@ -874,27 +1471,46 @@ export const synthesizeStory = async ({ script, catalog, config, client, voiceBo
   report.failedSpeakers = [...failedSpeakers];
   report.nonJapaneseSpeakers = [...nonJapaneseSpeakers];
   if (report.silentLines)
-    logger.warn?.(`TTS: ${report.silentLines} line(s) have no reference audio and are silent: ` +
-      report.silentSpeakers.join("、"));
+    logger.warn?.(
+      `TTS: ${report.silentLines} line(s) have no reference audio and are silent: ` +
+        report.silentSpeakers.join("、"),
+    );
   if (report.nonJapaneseLines)
-    logger.warn?.(`TTS: ${report.nonJapaneseLines} line(s) had no Japanese text for Irodori and are silent: ` +
-      report.nonJapaneseSpeakers.join("、"));
+    logger.warn?.(
+      `TTS: ${report.nonJapaneseLines} line(s) had no Japanese text for Irodori and are silent: ` +
+        report.nonJapaneseSpeakers.join("、"),
+    );
   if (report.failedLines)
-    logger.warn?.(`TTS: ${report.failedLines} line(s) failed after retries and are silent: ` +
-      report.failedSpeakers.join("、"));
+    logger.warn?.(
+      `TTS: ${report.failedLines} line(s) failed after retries and are silent: ` +
+        report.failedSpeakers.join("、"),
+    );
   if (report.fallbackLines)
-    logger.info?.(`TTS: ${report.fallbackLines} line(s) used the default voice (no named voice matched): ` +
-      report.fallbackSpeakers.join("、"));
-  logger.info?.(`TTS: ${result.size}/${lines.length} line(s) voiced` +
-    (Object.keys(report.voices).length ? ` (${Object.entries(report.voices).map(([n, c]) => `${n}:${c}`).join(", ")})` : ""));
+    logger.info?.(
+      `TTS: ${report.fallbackLines} line(s) used the default voice (no named voice matched): ` +
+        report.fallbackSpeakers.join("、"),
+    );
+  logger.info?.(
+    `TTS: ${result.size}/${lines.length} line(s) voiced` +
+      (Object.keys(report.voices).length
+        ? ` (${Object.entries(report.voices)
+            .map(([n, c]) => `${n}:${c}`)
+            .join(", ")})`
+        : ""),
+  );
   return result;
 };
 
 // Retry helper for transient TTS failures.
-export const withRetry = async (fn, { retries = 2, signal, onRetry = null } = {}) => {
+export const withRetry = async (
+  fn,
+  { retries = 2, signal, onRetry = null } = {},
+) => {
   let last;
   for (let i = 0; i <= retries; i++) {
-    try { return await fn(); } catch (e) {
+    try {
+      return await fn();
+    } catch (e) {
       last = e;
       if (signal?.aborted) throw signal.reason || e;
       if (!e.retryable || i === retries) throw e;
