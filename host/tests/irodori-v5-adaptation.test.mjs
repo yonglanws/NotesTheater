@@ -455,6 +455,28 @@ test("P2-11 defaultStyleCaption is independent fallback; clarity appends to non-
   );
 });
 
+test("P1-8 defaultStyleCaption fallback is bucket-filtered for high-energy emotion when base is empty", () => {
+  const prodDefault =
+    "steady, even delivery at a moderate pace, clear articulation, gentle natural tone";
+  const angry = v5.resolveV5StyleCaption("", {
+    emotion: "生气",
+    clarityEnabled: true,
+    defaultStyleCaption: prodDefault,
+  });
+  assert.ok(!angry.startsWith(","), `no leading separator: ${angry}`);
+  assert.ok(!/moderate pace|gentle natural tone|steady, even delivery/i.test(angry), angry);
+  assert.ok(angry.includes("clear articulation"), angry);
+  assert.equal(countOccurrences(angry, "clear articulation"), 1, angry);
+  assert.ok(v5.estimateV5CaptionTokens(angry) <= 256, angry);
+
+  const calm = v5.resolveV5StyleCaption("", {
+    emotion: "平静",
+    clarityEnabled: true,
+    defaultStyleCaption: prodDefault,
+  });
+  assert.ok(calm.includes("clear articulation"), calm);
+});
+
 test("P1-9 sanitizeIrodoriCaption and alignScriptTtsEmotionsAndCaptions have English v5 branch; v4 byte-identical", () => {
   const en =
     "soft, hesitant delivery... trailing off gently into a warm pause before the final phrase with careful and unhurried articulation throughout";

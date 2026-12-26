@@ -383,7 +383,28 @@ export const resolveV5StyleCaption = (
   if (!clarityEnabled) return capV5StyleCaption(base || fallback);
 
   if (!base) {
-    if (fallback) return capV5StyleCaption(fallback);
+    if (fallback) {
+      // Empty-base fallback substitutes the line caption; clarity is not prepended,
+      // but high-energy lines must never inherit calm/moderate pace/gentle conflicts.
+      const fallbackBucket = v5ClarityBucket(emotion);
+      if (fallbackBucket === "high") {
+        const kept = [];
+        const seenKept = new Set();
+        for (const rawClause of fallback.split(/[,;]+/)) {
+          const c = rawClause.trim();
+          const key = c.toLowerCase();
+          if (!c || seenKept.has(key)) continue;
+          if (!isBucketCompatibleCustomClause(key, fallbackBucket)) continue;
+          seenKept.add(key);
+          kept.push(c);
+        }
+        if (kept.length > 0) return capV5StyleCaption(kept.join(", "));
+        return capV5StyleCaption(
+          V5_CLARITY_BUCKET_CLAUSES.high.join(", "),
+        );
+      }
+      return capV5StyleCaption(fallback);
+    }
     return capV5StyleCaption(
       V5_CLARITY_BUCKET_CLAUSES.calm.join(", "),
     );
