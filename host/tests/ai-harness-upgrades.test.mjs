@@ -881,3 +881,35 @@ test("env overrides, save_story_draft shouldPolish gate, Phase 1 recommendedAsse
   });
   assert.equal(criticOut.normalization.dialogueLint.criticApplied, false, "critic introducing high-severity stageDirectionLeak must be rejected");
 });
+
+test("Phase 1 exploration enforces the intentional 4-turn cost guardrail even when agentMaxSteps/maxToolTurns exceed 4", async () => {
+  const missingCfg = path.join(tmpDir("nt-agent-cfg-"), "none.yaml");
+  const defaultCfg = loadConfig({ file: missingCfg, logger: quietLogger() });
+  assert.equal(defaultCfg.llm.agentMaxSteps, 10, "config default agentMaxSteps stays 10");
+
+  let chatTurns = 0;
+  let jsonTurns = 0;
+  const llm = {
+    available: true,
+    async chat() {
+      chatTurns++;
+      return {
+        content: "",
+        toolCalls: [{ id: `c${chatTurns}`, type: "function", function: { name: "lookup_character", arguments: '{"query":"灯"}' } }],
+      };
+    },
+    async json() {
+      jsonTurns++;
+      return { content: JSON.stringify({ researchBrief: "调研简报：已核实角色与素材" }) };
+    },
+  };
+  const res = await runPhase1Exploration({
+    llm, catalog: CATALOG, request: { prompt: "测试轮数上限" },
+    config: { ...BASE_CONFIG, llm: { ...BASE_CONFIG.llm, agentMaxSteps: 32 } },
+    maxToolTurns: 32, logger: quietLogger(),
+  });
+  assert.equal(chatTurns, 3, "at most 3 read-only tool rounds run when maxToolTurns is 32");
+  assert.equal(jsonTurns, 1, "the 4th and final turn is a forced summary");
+  assert.equal(chatTurns + jsonTurns, 4);
+  assert.ok(res.agentSteps <= 4);
+});

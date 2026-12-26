@@ -357,7 +357,7 @@ curl -sS -X POST http://127.0.0.1:9881/api/v1/script/check \
 | `history` | array | `[{role, content}]`，请求规范化保留最近 12 条（每条截到 2000 字）；提示词层实际注入 quick-cast 最近 4 条、写本提示词最近 6 条 |
 | `pipeline` | string | `single` / `staged` / `hybrid` / `agent`，覆盖本次任务的 `llm.pipeline`；`chat` 模式强制 `single` |
 | `directorReview` | boolean | 可选：覆盖 `llm.directorReview`（默认 `false`；开启时在分镜/配音导演后追加演技终审与微调补丁，并在有补丁时重跑校验修复） |
-| `maxToolTurns` / `agentMaxSteps` | number | 可选请求级字段：传入 Phase 1 探索轮数（经 `max(1, round)` 后内部仍夹紧到 `2..4`，最后一轮强制总结不调用工具） |
+| `maxToolTurns` / `agentMaxSteps` | number | 可选请求级字段：传入 Phase 1 探索轮数上限（内部 `Math.min(4, Math.max(2, round(...)))` 成本护栏夹紧到 `2..4`，即最多 3 轮工具调用 + 最后一轮强制 `llm.json` 总结禁用工具；配 `10` 或 `32` 也最多跑 4 轮） |
 | `title` | string | 标题；留空由 AI 取 |
 | `targetMinutes` | number | 目标时长，默认 `story.targetMinutes` |
 | `maxLines` | number | 台词条数上限，默认 `story.maxLines` |
@@ -860,7 +860,7 @@ node scripts/stories/official-bench.mjs --mode eval --run quick-eval --pipeline 
 已知工具链陷阱（代码未改，照抄旧示例必踩）：
 - `--mode eval` **强制要求 `--run <name>`**（格式同 `/^[A-Za-z0-9][A-Za-z0-9._-]*$/`），不给会直接报错退出 1。
 - `--ensure-corpus` 虽然在 CLI 被解析，但**只在 `--mode baseline` 分支转发**，`--mode eval` 不会自动拉语料——跑 `eval` 前必须先跑 `bench-corpus.mjs`（旧文档只写两行 `official-bench` 示例漏了 `bench-corpus` 和 `--run`，照抄必失败）。
-- `--mode eval` 里配置文件的 `configFile` 默认固定为 `<仓库根>/config.yaml` 且 CLI 没有传覆盖路径（**不吃 `OURNOTES_CONFIG` 改文件路径**；`host/tools/render-story.mjs` 的 config 加载同样硬编码 `ROOT/config.yaml`），但字段级的 `OURNOTES_*` 环境变量覆盖仍会生效。若你的配置在别处，请通过细粒度 env（如 `OURNOTES_LLM_BASE_URL`/`OURNOTES_LLM_MODEL` 等）覆盖或临时使用仓库根 `config.yaml`。
+- `--mode eval` 的配置文件按 **显式 `configFile` 参数 > `OURNOTES_CONFIG` > `OURNOTES_CONFIG_PATH` > `<仓库根>/config.yaml`** 解析（`runEvalMode` 先自动读 `<仓库根>/.env` 再解析路径，所以 `.env` 里的 `OURNOTES_CONFIG` 也生效；相对 env 路径按仓库根 `ROOT` 解析）。字段级 `OURNOTES_*` env 覆盖同样生效。（注意 `host/tools/render-story.mjs` 的 config 文件仍固定读 `ROOT/config.yaml`，不吃 `OURNOTES_CONFIG` 改文件路径。）
 - CLI 的 `--help` 文本漏列了 `--target-minutes`、`--max-lines`、`--ensure-corpus`（代码中确实支持解析这些参数，以源码 `parseArgs` 为准）。
 - `bench-corpus` 的 15 部精选集与上面 `baseline:stories` 的 30 个 `OFFICIAL_IDS` 不是同一组语料，缓存位置也不同（前者在 `cache/official-bench`，后者读 `OURNOTES_OFFICIAL_SITE`/`SAMPLE` 并写 `OURNOTES_AI_LAB`）。
 

@@ -655,6 +655,7 @@ const generateStaged = async ({
       config,
       retriever,
       logger,
+      // runPhase1Exploration clamps maxToolTurns to 2..4 turns by design (cost guardrail).
       maxToolTurns: request.maxToolTurns ?? config.llm?.agentMaxSteps ?? 4,
       signal,
     });

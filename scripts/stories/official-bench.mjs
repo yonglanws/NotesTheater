@@ -1000,6 +1000,14 @@ export const runBaselineMode = ({
   return { baselineReport, promptDoc };
 };
 
+// Explicit configFile option wins; otherwise OURNOTES_CONFIG > OURNOTES_CONFIG_PATH > <ROOT>/config.yaml
+// (matching loadConfig's default resolveDefaultConfigFile, with relative env paths resolved from ROOT).
+export const resolveOfficialBenchConfigFile = (configFile = undefined, envObj = process.env) => {
+  if (configFile && String(configFile).trim()) return path.resolve(String(configFile));
+  const custom = String(envObj.OURNOTES_CONFIG || envObj.OURNOTES_CONFIG_PATH || "").trim();
+  return custom ? path.resolve(ROOT, custom) : path.join(ROOT, "config.yaml");
+};
+
 export const runEvalMode = async ({
   runName,
   ids = null,
@@ -1015,14 +1023,15 @@ export const runEvalMode = async ({
   siteDir = defaultBenchDirs().siteDir,
   corpusDir = defaultBenchDirs().corpusDir,
   personaRoot = DEFAULT_PERSONA_ROOT,
-  configFile = path.join(ROOT, "config.yaml"),
+  configFile = undefined,
   logger = console,
 } = {}) => {
   if (!runName || !/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(runName)) {
     throw new Error("--run must be a safe name (letters, digits, . _ -)");
   }
+  // Load .env first so an OURNOTES_CONFIG / OURNOTES_CONFIG_PATH defined in .env is also honored below.
   loadDotEnv({ logger });
-  const cfg = loadConfig({ file: configFile });
+  const cfg = loadConfig({ file: resolveOfficialBenchConfigFile(configFile, process.env) });
   if (!cfg.llm.enabled || !cfg.llm.model) throw new Error("llm.enabled and llm.model are required in config");
   const secrets = [cfg.secrets.llmApiKey, cfg.secrets.ttsApiKey, cfg.secrets.apiKey]
     .filter((s) => typeof s === "string" && s.length >= 4);

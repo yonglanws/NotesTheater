@@ -161,7 +161,7 @@ node scripts/stories/bench-corpus.mjs
 node scripts/stories/official-bench.mjs --mode baseline
 
 # 3) Short-prompt restoration eval (--mode eval REQUIRES --run; --render also runs frame-audit automatically per render)
-#    Reads <repo>/config.yaml directly (OURNOTES_CONFIG filename override is ignored here; field env overrides apply).
+#    Config path: explicit option > OURNOTES_CONFIG > OURNOTES_CONFIG_PATH > <repo>/config.yaml (auto-loads .env; field env overrides apply).
 #    --ensure-corpus is only forwarded in --mode baseline; run bench-corpus.mjs first for eval.
 node scripts/stories/official-bench.mjs --mode eval --run quick-eval --pipeline hybrid --render --render-limit 2
 ```

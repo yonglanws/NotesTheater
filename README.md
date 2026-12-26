@@ -159,7 +159,7 @@ node scripts/stories/bench-corpus.mjs
 node scripts/stories/official-bench.mjs --mode baseline
 
 # 3) 提示词还原评测（--mode eval 必须指定 --run；--render 会自动对每个渲染结果跑 frame-audit）
-#    固定读取 <仓库根>/config.yaml（不吃 OURNOTES_CONFIG 文件名，但字段 env 覆盖仍生效；--ensure-corpus 只对 baseline 模式生效）
+#    配置路径优先级：显式参数 > OURNOTES_CONFIG > OURNOTES_CONFIG_PATH > <仓库根>/config.yaml（自动读 .env，字段级 OURNOTES_* env 覆盖仍生效；--ensure-corpus 只对 baseline 模式生效）
 node scripts/stories/official-bench.mjs --mode eval --run quick-eval --pipeline hybrid --render --render-limit 2
 ```
 

@@ -150,8 +150,9 @@ llm:
   #   仅结果元数据 pipeline 名称不同。Phase 1 失败时按 agentFallbackToStaged 退回无探索 staged。
   # single：一次调用写完整剧本（mode: chat 也强制走 single）。
   pipeline: staged
-  agentMaxSteps: 10          # Phase 1 探索轮数配置（本文件允许 4~32，env: OURNOTES_LLM_AGENT_MAX_STEPS）；
-                             # 注意探索函数内部将轮数再夹在 2~4，故配置 >=4 时实际最多 4 轮（最后一轮强制输出简报、禁用工具）
+  agentMaxSteps: 10          # Agent 循环预算配置上限（config 允许 4~32 默认 10，env: OURNOTES_LLM_AGENT_MAX_STEPS）；
+                             # 当前生产管线只把它作为 Phase 1 maxToolTurns 入参（请求级 maxToolTurns 优先），Phase 1 成本护栏固定把轮数夹在 2~4：
+                             # 即最多 3 轮工具调用 + 最后 1 轮强制 llm.json 输出简报（禁用工具），配置 >4 也不会在 Phase 1 跑出超过 4 轮
   polishDialogue: true       # staged/hybrid/agent：对白质量检查未通过时进行外科手术式润色
   directorReview: false      # staged/hybrid/agent：分镜与配音导演后追加总导演终审与微调补丁
   condenseDialogue: true     # staged/hybrid/agent：台词超长时自动精简到官方句数上限内

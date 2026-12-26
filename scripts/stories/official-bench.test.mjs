@@ -4,9 +4,10 @@ import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
 import { BENCH_STORIES, extractEpisodeMetadata } from "./bench-corpus.mjs";
+import { ROOT } from "../../host/config.js";
 import {
   analyzeEpisodeDirecting, compareStoryPair, extractShortRestorationPrompt,
-  extractTopicKeywords, loadNonPjskPersonas, scaleStoryBudget,
+  extractTopicKeywords, loadNonPjskPersonas, resolveOfficialBenchConfigFile, runEvalMode, scaleStoryBudget,
 } from "./official-bench.mjs";
 
 const makeTempDir = () => fs.mkdtempSync(path.join(os.tmpdir(), "ournotes-bench-test-"));
@@ -179,4 +180,57 @@ test("extractShortRestorationPrompt falls back from time-only Location to Map st
   const out = extractShortRestorationPrompt({ episode, manifest, guide });
   assert.equal(out.location, "RiNG 入口大厅");
   assert.ok(out.prompt.includes("在RiNG 入口大厅"));
+});
+
+test("official-bench --mode eval config path honors configFile option, OURNOTES_CONFIG, OURNOTES_CONFIG_PATH and .env", async () => {
+  assert.equal(resolveOfficialBenchConfigFile(undefined, {}), path.join(ROOT, "config.yaml"));
+  assert.equal(
+    resolveOfficialBenchConfigFile(undefined, { OURNOTES_CONFIG_PATH: "custom/alias.yaml", OURNOTES_CONFIG: "custom/main.yaml" }),
+    path.resolve(ROOT, "custom/main.yaml"),
+    "OURNOTES_CONFIG wins over OURNOTES_CONFIG_PATH and relative paths resolve from ROOT",
+  );
+  assert.equal(
+    resolveOfficialBenchConfigFile(undefined, { OURNOTES_CONFIG_PATH: "/abs/alias.yaml" }),
+    path.resolve("/abs/alias.yaml"),
+  );
+  const explicit = path.join(makeTempDir(), "explicit.yaml");
+  assert.equal(resolveOfficialBenchConfigFile(explicit, { OURNOTES_CONFIG: "/ignored.yaml" }), explicit);
+
+  // runEvalMode must actually load config from env-configured path (proven via llm.enabled:false error gate)
+  // and from OURNOTES_CONFIG defined inside a dotenv file loaded by runEvalMode itself.
+  const dir = makeTempDir();
+  const customYaml = path.join(dir, "custom-bench-config.yaml");
+  fs.writeFileSync(customYaml, "llm:\n  enabled: false\n  model: synthetic-bench-model\n");
+  const dotenvPath = path.join(dir, "synthetic-bench.env");
+  fs.writeFileSync(dotenvPath, `OURNOTES_CONFIG=${customYaml.replace(/\\/g, "/")}\n`);
+
+  const envKeys = ["OURNOTES_CONFIG", "OURNOTES_CONFIG_PATH", "OURNOTES_ENV_FILE"];
+  const saved = Object.fromEntries(envKeys.map((k) => [k, process.env[k]]));
+  const logger = { debug() {}, info() {}, warn() {}, error() {}, child() { return this; } };
+  const isConfigGateError = (e) => /llm\.enabled and llm\.model are required in config/.test(e.message);
+  try {
+    delete process.env.OURNOTES_CONFIG;
+    process.env.OURNOTES_CONFIG_PATH = customYaml;
+    await assert.rejects(runEvalMode({ runName: "cfgpathtest", logger }), isConfigGateError);
+
+    process.env.OURNOTES_CONFIG = customYaml;
+    process.env.OURNOTES_CONFIG_PATH = path.join(dir, "should-not-be-used.yaml");
+    await assert.rejects(runEvalMode({ runName: "cfgpathtest", logger }), isConfigGateError);
+
+    // Path supplied ONLY inside the synthetic .env (via OURNOTES_ENV_FILE override).
+    delete process.env.OURNOTES_CONFIG;
+    delete process.env.OURNOTES_CONFIG_PATH;
+    process.env.OURNOTES_ENV_FILE = dotenvPath;
+    await assert.rejects(runEvalMode({ runName: "cfgpathtest", logger }), isConfigGateError);
+    assert.equal(process.env.OURNOTES_CONFIG, customYaml.replace(/\\/g, "/"), "synthetic .env loaded OURNOTES_CONFIG");
+
+    // Explicit configFile option still takes precedence over env.
+    delete process.env.OURNOTES_ENV_FILE;
+    delete process.env.OURNOTES_CONFIG;
+    await assert.rejects(runEvalMode({ runName: "cfgpathtest", configFile: customYaml, logger }), isConfigGateError);
+  } finally {
+    for (const k of envKeys) {
+      if (saved[k] === undefined) delete process.env[k]; else process.env[k] = saved[k];
+    }
+  }
 });

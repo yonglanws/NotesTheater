@@ -1444,6 +1444,9 @@ export const runPhase1Exploration = async ({
     .slice(0, 28)
     .map((m) => `${m.name}(model=${m.id}${m.band ? `,${m.band}` : ""})`)
     .join("、");
+  // Intentional Phase 1 cost guardrail (do NOT remove): 1~3 read-only tool rounds (lookup_character,
+  // search_official_corpus, search_assets) plus 1 forced llm.json summary turn = at most 4 LLM turns.
+  // Matches S phase1Explore.ts's <=4 cap; larger agentMaxSteps / maxToolTurns must not expand Phase 1 into a long loop.
   const maxTurns = Math.min(4, Math.max(2, Math.round(Number(maxToolTurns) || 4)));
 
   const baseSystemPrompt = [
