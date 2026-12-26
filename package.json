@@ -25,7 +25,7 @@
     "init-config": "node scripts/init-config.mjs",
     "build:rust": "node native/ournotes-export-rs/build.mjs",
     "test:rust": "node native/ournotes-export-rs/build.mjs --test",
-    "start": "node host/main.js",
+    "start": "node --max-old-space-size=1536 host/main.js",
     "check": "node host/tools/check.mjs",
     "tts:check": "node host/tools/tts-check.mjs",
     "test": "node --test tests/unit/*.test.mjs",

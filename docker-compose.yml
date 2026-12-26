@@ -28,6 +28,10 @@ services:
       - path: .env
         required: false
     environment:
+      # --max-old-space-size caps V8 old-space only: it does NOT cap ArrayBuffer/Buffer external memory, NAPI Rust
+      # Vec<u8> buffers, libuv thread stacks, or Chromium/ffmpeg child RSS. Keep pairing it with bounded frame queues,
+      # memory guards and periodic browser recycling. Override in .env with NODE_OPTIONS=--max-old-space-size=2048.
+      NODE_OPTIONS: '${NODE_OPTIONS:---max-old-space-size=1536}'
       MALLOC_ARENA_MAX: '${MALLOC_ARENA_MAX:-2}'
       MALLOC_MMAP_THRESHOLD_: '${MALLOC_MMAP_THRESHOLD_:-131072}'
     volumes:

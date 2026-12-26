@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { test } from "node:test";
@@ -43,6 +44,8 @@ test("docker-compose base and GPU overlays parse cleanly and align service/init/
   assert.equal(svc.restart, "unless-stopped");
   assert.ok(String(svc.environment?.MALLOC_ARENA_MAX || "").includes("2"));
   assert.ok(String(svc.environment?.MALLOC_MMAP_THRESHOLD_ || "").includes("131072"));
+  assert.equal(svc.environment?.NODE_OPTIONS, "${NODE_OPTIONS:---max-old-space-size=1536}",
+    "base compose explicitly interpolates NODE_OPTIONS with the 1536 MB default");
   assert.ok(Array.isArray(svc.volumes) && svc.volumes.some((v) => String(v).includes("/app/output")));
   assert.ok(Array.isArray(svc.volumes) && svc.volumes.some((v) => String(v).includes("/app/cache")));
 
@@ -59,6 +62,43 @@ test("docker-compose base and GPU overlays parse cleanly and align service/init/
   assert.equal(inSvc.environment.OURNOTES_GPU_PROFILE, "intel");
   assert.ok(inSvc.devices.includes("/dev/dri:/dev/dri"));
   assert.equal(inSvc.ipc, "host");
+  assert.equal(inSvc.environment.NODE_OPTIONS, svc.environment.NODE_OPTIONS,
+    "intel overlay and base compose share the same NODE_OPTIONS default interpolation");
+});
+
+test("bare-metal npm start sets cross-platform --max-old-space-size=1536 and V8 heap limit matches expectation", () => {
+  const rootPkg = JSON.parse(readRoot("package.json"));
+  const hostPkg = JSON.parse(readRoot("host/package.json"));
+  assert.equal(rootPkg.scripts.start, "node --max-old-space-size=1536 host/main.js");
+  assert.equal(hostPkg.scripts.start, "node --max-old-space-size=1536 main.js");
+  for (const script of [rootPkg.scripts.start, hostPkg.scripts.start]) {
+    assert.doesNotMatch(script, /(?:^|\s)NODE_OPTIONS=/, "start scripts must not use POSIX-only inline env assignment");
+  }
+
+  // Dockerfile still sets container ENV NODE_OPTIONS default matching compose/start.
+  assert.match(readRoot("Dockerfile"), /NODE_OPTIONS=--max-old-space-size=1536/);
+
+  const cleanEnv = { ...process.env };
+  delete cleanEnv.NODE_OPTIONS;
+  const probeHeapMb = (args = [], env = cleanEnv) => Number(execFileSync(
+    process.execPath, [...args, "-e", "process.stdout.write(String(require('v8').getHeapStatistics().heap_size_limit / 1048576))"],
+    { env, encoding: "utf8" },
+  ).trim());
+
+  // Note: on Node 24 heap_size_limit also includes young-generation reserve (~192 MB on x64), so with
+  // --max-old-space-size=1536 the measured heap_size_limit is 1728 MB (1536 MB old-space + 192 MB reserve).
+  const viaFlag1536 = probeHeapMb(["--max-old-space-size=1536"]);
+  const viaEnv1536 = probeHeapMb([], { ...cleanEnv, NODE_OPTIONS: "--max-old-space-size=1536" });
+  const viaFlag1024 = probeHeapMb(["--max-old-space-size=1024"]);
+  const uncapped = probeHeapMb([]);
+
+  for (const mb of [viaFlag1536, viaEnv1536]) {
+    assert.ok(mb >= 1536 && mb <= 1536 * 1.25, `heap_size_limit ${mb} MB within expected range [1536, 1920]`);
+  }
+  assert.equal(viaFlag1536, viaEnv1536, "CLI flag and NODE_OPTIONS produce identical heap limit");
+  assert.ok(viaFlag1536 < uncapped, `capped heap limit (${viaFlag1536}) < uncapped default (${uncapped})`);
+  assert.ok(Math.abs((viaFlag1536 - viaFlag1024) - 512) <= 32,
+    `1536 vs 1024 old-space caps differ by ~512 MB (got ${viaFlag1536 - viaFlag1024} MB)`);
 });
 
 test(".dockerignore and .env.example protect secrets and exclude heavy local artifacts", () => {
