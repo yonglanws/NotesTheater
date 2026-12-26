@@ -149,7 +149,7 @@ const SAFE_SCOPED_SET = new Set(SAFE_SCOPED_V5_TAGS);
 const UNSAFE_EMOJI_V5_RE = /(?:🥵|👅|💋|😴|🥤|🥴|👃)/gu;
 // Punctuation-only / lone-sokuon lines (ignoring tags and emojis) must become vocal cues.
 const NON_VERBAL_STRIP_V5_RE =
-  /(?:<[^>]*>|\[[^\]]*\]|[\s…‥⋯.。、,!！?？—―─\-~～「」『』()（）【】\[\]・っッ]|[\p{Extended_Pictographic}\uFE0F\u200D])/gu;
+  /(?:<[^>]*>|\[[^\]]*\]|[\s…‥⋯.。、,!！?？—―─~～「」『』()（）【】[\]・っッ-]|[\p{Extended_Pictographic}\uFE0F\u200D])/gu;
 const HAS_SOKUON_V5_RE = /[っッ]/u;
 const HAS_EXCLAMATION_V5_RE = /[!！]/u;
 const CRY_HINT_V5_RE =
@@ -214,7 +214,7 @@ const cleanAsciiBracketTag = (inner) => {
     .replace(/\s+/g, " ")
     .trim();
   // Only printable ASCII English tags (letters, digits, spaces, commas, hyphens, apostrophes).
-  if (!/^[a-zA-Z0-9][a-zA-Z0-9 ,'\-]*$/.test(t)) return "";
+  if (!/^[a-zA-Z0-9][a-zA-Z0-9 ,'-]*$/.test(t)) return "";
   if (UNSAFE_V5_TAG_RE.test(t)) return "";
   return `[${t}]`;
 };
@@ -239,15 +239,15 @@ export const sanitizeV5TaggedText = (
 
   // Protect kept square-bracket tags with placeholders; drop unsafe/non-ASCII tags and stray brackets.
   const bracketTags = [];
-  s = s.replace(/\[([^\[\]\n]{1,80})\]/gu, (full, inner) => {
+  s = s.replace(/\[([^[\]\n]{1,80})\]/gu, (full, inner) => {
     const tag = cleanAsciiBracketTag(inner);
     if (!tag || bracketTags.length >= 4) return " ";
     const idx = bracketTags.length;
     bracketTags.push(tag);
-    return `\u0000B${idx}\u0000`;
+    return `\uE000B${idx}\uE001`;
   });
   // Drop any leftover unclosed square brackets (e.g. `[whisper`).
-  s = s.replace(/[\[\]]/gu, "");
+  s = s.replace(/\[|\]/gu, "");
 
   // Collect valid scoped XML tag tokens and match balanced pairs via a stack.
   const xmlTokens = [];
@@ -292,7 +292,7 @@ export const sanitizeV5TaggedText = (
 
   // Restore bracket placeholders and tidy whitespace without breaking Japanese punctuation.
   rebuilt = rebuilt
-    .replace(/\u0000B(\d+)\u0000/gu, (_, idx) => bracketTags[Number(idx)] || "")
+    .replace(/\uE000B(\d+)\uE001/gu, (_, idx) => bracketTags[Number(idx)] || "")
     .replace(/[ \t]{2,}/g, " ")
     .replace(/\n{2,}/g, "\n")
     .trim();
