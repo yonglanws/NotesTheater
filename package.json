@@ -9,13 +9,13 @@
   "workspaces": [
     "host"
   ],
-  "homepage": "https://github.com/empty-sekai/ournotes-player#readme",
+  "homepage": "https://github.com/yonglanws/NotesTheater#readme",
   "bugs": {
-    "url": "https://github.com/empty-sekai/ournotes-player/issues"
+    "url": "https://github.com/yonglanws/NotesTheater/issues"
   },
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/empty-sekai/ournotes-player.git"
+    "url": "git+https://github.com/yonglanws/NotesTheater.git"
   },
   "engines": {
     "node": ">=22"

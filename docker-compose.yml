@@ -13,8 +13,8 @@
 # =============================================================================
 
 services:
-  ournotes-player:
-    image: ournotes-player:latest
+  notes-theater:
+    image: notes-theater:latest
     build:
       context: .
       dockerfile: Dockerfile

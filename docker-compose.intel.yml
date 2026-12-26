@@ -1,5 +1,5 @@
 # =============================================================================
-# ournotes-player — Intel iGPU / Arc Hardware Acceleration Overlay
+# NotesTheater — Intel iGPU / Arc Hardware Acceleration Overlay
 # =============================================================================
 # Usage:
 #   docker compose -f docker-compose.yml -f docker-compose.intel.yml up -d
@@ -9,7 +9,7 @@
 # =============================================================================
 
 services:
-  ournotes-player:
+  notes-theater:
     devices:
       - /dev/dri:/dev/dri
     group_add:
@@ -22,4 +22,4 @@ services:
       OURNOTES_GPU_MODE: intel
       LIBVA_DRIVER_NAME: '${LIBVA_DRIVER_NAME:-iHD}'
       NODE_OPTIONS: '${NODE_OPTIONS:---max-old-space-size=1536}'
-      # On <=8 GiB hosts (e.g. server 55), consider setting OURNOTES_MEMORY_PROFILE: low in .env or here.
+      # On <=8 GiB hosts, consider setting OURNOTES_MEMORY_PROFILE=low in .env or here.

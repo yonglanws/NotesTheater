@@ -1,16 +1,23 @@
 # =============================================================================
-# voices.yaml —— 本项目自己的音色表（不使用 AstrBot 的配置格式）
+# voices.yaml —— NotesTheater 音色表模板（宿主自有格式）
 # =============================================================================
-# 在 config.yaml 里写：
+# 在 config.yaml 里写（voicesFile 相对路径按仓库根目录解析，不按本文件所在目录）：
 #   tts:
 #     voicesFile: "voices.yaml"
 #
-# 路径都是 TTS 服务端看到的路径（例如 /srv/gpt-sovits/...），不是本机路径。
-# provider 可以是 gpt-sovits 或 irodori，同一份表通用：GPT-SoVITS 忽略 loraAdapter / caption /
-# refAudioPaths / speed / numSteps，Irodori 忽略 gptWeightsPath / sovitsWeightsPath / promptText。
-# 先用 `npm run tts:check` 检查列表，再 `npm run tts:check -- --synthesize` 逐角色试音。
+# 参考音频/LoRA 路径都是 TTS 服务端看到的路径（例如 /srv/gpt-sovits/...），不是本机路径。
+# provider 可以是 gpt-sovits 或 irodori，同一份表通用，但跨后端字段回退有细节：
+# - GPT-SoVITS 用 speedFactor 作 speed_factor；未显式写 speedFactor 时角色的 speed 也会回退进去，所以 GSV 语速请写
+#   speedFactor。GSV 请求体不带 loraAdapter / caption / refAudioPaths / numSteps。
+# - Irodori 用 speed（ttsSpeed > 情绪/预设 speed > 情绪 speedFactor > 角色 speed > 角色 speedFactor > tts.speedFactor，
+#   常态夹紧在 0.92~1.08，specialScene 为 0.85~1.18）；不把 promptText 当参考文本发送，但未写 caption 时会把本角色
+#   的 promptText 当 caption 回退。忽略 gptWeightsPath / sovitsWeightsPath。
+# - defaultVoice 只接受 refAudioPath / promptText / promptLang（多写 caption / loraAdapter / refAudioPaths 会被告警丢弃）。
+# 先用 `npm run tts:check` 检查列表，再 `npm run tts:check -- --synthesize` 逐角色试音
+# （裸机若密钥/TTS 地址写在 .env，需 `node --env-file=.env host/tools/tts-check.mjs` 或先导出环境变量）。
 # GPT-SoVITS 的参考音频要求：干净人声、5~15 秒、与 promptText 逐字一致；promptText 错了会明显影响音色。
-# Irodori 只读日文；caption 是表演描述（日语），不是参考音频的逐字文本。
+# Irodori 只读日文；caption 是表演/韵律描述（强烈建议日语），不是参考音频的逐字文本，也不要写角色身份、
+# 性别、年龄或基础音色词（sanitizeIrodoriCaption 会剥离这些词，并把长度限制在 120 字 / 4 个日文分句内）。
 # 完整说明见 docs/tts.md。
 
 # 没有单独配置的角色使用这个音色。可以只写 refAudioPath；promptText 建议写。
@@ -57,16 +64,16 @@ voices:
         promptLang: ja
 
   # Irodori 示例：LoRA adapter + 多参考音频 + 表演描述。characterName 是 name 的别名，
-  # emotions 里的 emotion 是 label 的别名，所以 MSST 的角色块可以基本原样粘过来。
-  - characterName: 晓山瑞希
-    aliases: [瑞希, 暁山瑞希, mizuki]
-    loraAdapter: /srv/Irodori-TTS/models/LoRA/PJSK/晓山瑞希/lora_adapter
-    refAudioPath: /srv/Irodori-TTS/models/LoRA/PJSK/晓山瑞希/emotion_refs/main.wav
-    # refAudioPaths: [/srv/refs/mizuki-1.wav, /srv/refs/mizuki-2.wav]   # 多参考时优先于 refAudioPath
-    caption: 落ち着いた、穏やかな口調で話している。
+  # emotions 里的 emotion 是 label 的别名，所以 SekaiTheater 的角色块可以基本原样粘过来。
+  - characterName: 千早爱音
+    aliases: [爱音, 千早愛音, Chihaya Anon, anon]
+    loraAdapter: /srv/Irodori-TTS/models/LoRA/ournotes/千早爱音/lora_adapter
+    refAudioPath: /srv/Irodori-TTS/models/LoRA/ournotes/千早爱音/emotion_refs/main.wav
+    # refAudioPaths: [/srv/refs/anon-1.wav, /srv/refs/anon-2.wav]   # 多参考时优先于 refAudioPath
+    caption: 明るく、少し弾むように自然に話している。
     speed: 1.0
     numSteps: 32
     emotions:
       - emotion: 开心
-        refAudioPath: /srv/Irodori-TTS/models/LoRA/PJSK/晓山瑞希/emotion_refs/happy.wav
-        caption: 明るく、優しい口調で話している。
+        refAudioPath: /srv/Irodori-TTS/models/LoRA/ournotes/千早爱音/emotion_refs/happy.wav
+        caption: 楽しそうに、声のトーンを少し上げて話している。

@@ -2,7 +2,7 @@
 set -euo pipefail
 
 # =============================================================================
-# ournotes-player Docker Entrypoint
+# NotesTheater Docker Entrypoint
 # =============================================================================
 # - Works with zero config.yaml (pure environment variables) or mounted /app/config.yaml
 # - Auto-discovers full Chromium binary (never falls back to headless-shell)
@@ -148,7 +148,7 @@ fi
 # 6. Print clean startup summary
 cat <<EOF
 ================================================================================
- ournotes-player (Docker)
+ NotesTheater (Docker)
 --------------------------------------------------------------------------------
  Config file      : ${config_status}
  Listen           : ${OURNOTES_HOST:-0.0.0.0}:${OURNOTES_PORT:-9881} (API auth: ${api_auth_status})

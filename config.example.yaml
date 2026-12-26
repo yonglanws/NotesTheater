@@ -1,5 +1,5 @@
 # =============================================================================
-# ournotes host 配置
+# NotesTheater 配置（config.yaml）
 # =============================================================================
 # ┌───────────────────────────────────────────────────────────────────────────┐
 # │ 5 分钟极速配置区 / 5-Minute Quick Start                                     │
@@ -24,7 +24,11 @@
 #
 # 优先级：细粒度 OURNOTES_* 环境变量 > 组合预设 (OURNOTES_GPU_PROFILE / OURNOTES_MEMORY_PROFILE)
 #         > config.yaml (可用 OURNOTES_CONFIG / OURNOTES_CONFIG_PATH 指定自定义路径) > 内置默认值
+# 并非所有字段都有 env 入口：例如 llm.fallbackModels / llm.modelExtraBody / llm.stageModels / tts.voicesFile 仅支持写在本文件。
 # 密钥只从环境变量读取；不要把 API Key 写进本文件。
+# .env 仅由 Docker Compose 自动读取；裸机 `npm start` / `npm run check` 不会自动加载 .env！
+#   裸机使用 .env 请显式执行 `node --env-file=.env host/main.js` / `node --env-file=.env host/tools/check.mjs`，
+#   或先在 shell 中导出变量（Bash: `set -a; . ./.env; set +a`）后再运行 `npm start` / `npm run check`。
 # 角色很多时，音色表放在 voices.yaml（格式见 voices.example.yaml），这里只写 voicesFile。
 # 运行 `npm run check` 检查配置、ffmpeg、Chrome、站点、音色；运行 `npm start` 启动服务。
 
@@ -36,14 +40,16 @@ server:
   host: 127.0.0.1            # 只在本机使用；要通过反向代理对外时改 0.0.0.0，并配置 security.apiKeyEnv（env: OURNOTES_HOST）
   cors: false                # 只有配置了 corsOrigins 才返回 CORS 头（env: OURNOTES_SERVER_CORS）
   corsOrigins: []            # 可信来源白名单，例如 ["https://bot.example.org"]；不支持 *（env: OURNOTES_CORS_ORIGINS）
+  rateLimitWindowMs: 60000   # 限流窗口 ms（代码默认 60000，范围 1000~3600000；env: OURNOTES_RATE_LIMIT_WINDOW_MS）
+  rateLimitMax: 60           # 窗口内单 IP 对 generate/render/script/generate 的最大请求数；0 = 关闭限流（env: OURNOTES_RATE_LIMIT_MAX）
 
 # ---------------------------------------------------------------------------
 # 密钥与访问控制
 # ---------------------------------------------------------------------------
 security:
   apiKeyEnv: OURNOTES_API_KEY     # 非空时，除 health 外的 API 需要 Authorization: Bearer <该环境变量的值>
-  allowPrivateServiceEndpoints: true  # env: OURNOTES_ALLOW_PRIVATE_SERVICE_ENDPOINTS
-  # ^ LLM / TTS 是运维自己配置的服务地址。本地 GPT-SoVITS 通常需要 true；不使用内网服务时建议改 false。
+  allowPrivateServiceEndpoints: true  # 代码默认 false；本模板为兼容内网 LLM/TTS 显式开启（env: OURNOTES_ALLOW_PRIVATE_SERVICE_ENDPOINTS）
+  # ^ LLM / RAG / TTS 是运维自己配置的服务地址。本地 GPT-SoVITS / Ollama / Irodori 需要 true；全用公网端点时建议改回 false。
   #   故事数据里的远程媒体等“调用方输入的 URL”永远走严格校验，不受此项影响。
 
 # ---------------------------------------------------------------------------
@@ -73,6 +79,9 @@ assets:
 bgm:
   enabled: true              # 导出混音时是否混入 BGM（env: OURNOTES_BGM_ENABLED）
   volume: 0.7                # BGM 总线增益 0.0 - 1.0（游戏官方默认 0.7；env: OURNOTES_BGM_VOLUME）
+  # 事件混音的其余音频规则为固定行为、无独立 YAML/env 开关（不要写 se: 或 tts.volume，会报未知配置）：
+  # SE 总线增益固定 0.80，事件混音 Voice 总线增益为 1.0；Voice/SE 自动压 BGM（分别压到 0.65 / 0.80，0.5s 释放，重叠取最小）；
+  # 混音 WAV 写出前统一经过 knee 0.75（约 -2.5 dBFS）到 ceiling 0.8912509（-1.0 dBFS）的 tanh 软限幅。
 
 # ---------------------------------------------------------------------------
 # 故事默认值
@@ -87,9 +96,10 @@ story:
   maxLines: 120              # 最大台词条数
   maxOnStage: 3              # 同台人数：3 = 官方群像（far-left/center/far-right）；2 = 严格双人
   cast: []                   # 角色白名单（models.json 的 id 或 character）；留空自动选
-  # 角色人格目录（*.md）：省略时默认自动加载仓库内置 personas（29 份 BanG Dream! Our Notes 非 PJSK 角色卡，含家团/梦限大/茉团/鸡狗 4 组）。
-  # 追加目录如 [personas, /path/to/custom] 可叠加并覆盖同名角色；设为 [] 或 OURNOTES_STORY_PERSONA_DIRS=none 可禁用。
-  # （env: OURNOTES_STORY_PERSONA_DIRS，逗号分隔；staged/hybrid 管线只把入选角色的完整角色卡放进写台词那一轮）
+  # 角色人格目录（*.md）：省略或写 null 时自动加载仓库内置 personas（29 份 Our Notes 角色卡，家团/梦限大/茉团/鸡狗 4 组）。
+  # 显式列表会整体替换自动发现列表：追加内置请写 [personas, /path/to/custom] 或 [auto, /path/to/custom]（auto 关键字展开为内置目录）；
+  # 设为 YAML [] 或环境变量 none/off 可禁用（注意 env 设置后会整体替换本列表，不是追加）。角色卡按优先级覆盖同名 persona。
+  # （env: OURNOTES_STORY_PERSONA_DIRS，逗号分隔；staged/hybrid/agent 管线只把入选角色的完整角色卡放进写台词那一轮）
   personaDirs: [personas]
   # 同名角色直接写在配置里也可以；与目录角色卡同名时覆盖其字段。
   personas: []
@@ -100,29 +110,55 @@ story:
 llm:
   enabled: true
   baseUrl: https://api.openai.com/v1    # ← env: OURNOTES_LLM_BASE_URL
-  apiKeyEnv: OURNOTES_LLM_API_KEY       # ← 只从该环境变量读取密钥
-  model: gpt-4.1-mini                   # ← env: OURNOTES_LLM_MODEL
+  apiKeyEnv: OURNOTES_LLM_API_KEY       # ← 只从该环境变量读取密钥（改变量名本身可用 env OURNOTES_LLM_API_KEY_ENV）
+  model: gpt-4.1-mini                   # 主模型 ← env: OURNOTES_LLM_MODEL
+  # --- 模型路由与回退（以下 3 项仅支持本文件 config.yaml，无 OURNOTES_* 环境变量映射）---
+  fallbackModels: []                    # 全局备用模型名列表（去空白、去重保序）；默认 [] = 不做跨模型回退
+  # fallbackModels: ["backup-model-a", "backup-model-b"]
+  modelExtraBody: {}                    # 按模型名附加请求体字段（浅合并对象，只在该模型被尝试时注入）
+  # modelExtraBody:
+  #   gpt-4.1-mini:
+  #     top_p: 0.95
+  #     reasoning_effort: ""              # 蛇形键 reasoning_effort：设空字符串/null 可抑制全局 llm.reasoningEffort
+  stageModels: {}                       # 按阶段覆盖模型与采样参数；支持 "*" 通配（仅在精确键与规范化基名都未命中时兜底，不合并）
+                                        # 匹配顺序：精确 stage 键 > 去掉开头 agent- 与末尾 -retry/-repair 后的基名 > "*"
+  # stageModels:
+  #   dialogue:                           # 也命中 dialogue-repair 与（通过 -retry 归一的）dialogue-retry
+  #     model: dialogue-model
+  #     fallbackModels: ["dialogue-backup"]  # 排在阶段主模型之后、全局 fallbackModels 之前（全局回退不会被清掉）
+  #     temperature: 0.8
+  #     maxTokens: 16384                  # >= 256
+  #     reasoningEffort: medium           # minimal | low | medium | high | max（比顶层多支持 max）
+  #     extraBody: { top_p: 0.95 }        # 注意子字段叫 extraBody，浅覆盖 modelExtraBody 同名键
+  #   storyboard:                         # 分镜修复也显式归到 storyboard（写 storyboard-repair 键不会命中分镜修复）
+  #     model: storyboard-model
+  #   tts-translate:                      # TTS 翻译与情绪判别也走同一客户端：tts-translate / tts-emotion
+  #     model: fast-cheap-model
   reasoningEffort: ""                   # 可选思考强度：minimal / low / medium / high；空 = 服务端默认
-                                        # env: OURNOTES_LLM_REASONING_EFFORT
+                                        # env: OURNOTES_LLM_REASONING_EFFORT（顶层不支持 max）
   temperature: 0.85
   maxTokens: 8192
   timeoutMs: 120000
-  retries: 2
-  concurrency: 2                        # 同时发往 LLM 的请求上限；超出的请求 FIFO 等待（env: OURNOTES_LLM_CONCURRENCY）
-  repairRounds: 2            # 生成后自动修复的最大轮数
+  retries: 2                            # 每个模型内部的可重试失败重试次数（0~8，重试总尝试次数 = retries + 1；退避 0.7s 起指数翻倍封顶 8s）
+  concurrency: 2                        # 同时发往 LLM 的逻辑请求上限（一次逻辑调用的全部重试/跨模型回退共用 1 个槽位，FIFO 等待）
+                                        # env: OURNOTES_LLM_CONCURRENCY
+  repairRounds: 2            # 生成后自动修复的最大轮数（0~4）
   # staged（默认）：选角 → 写台词（只带入选角色的完整角色卡）→ 写分镜/动作/BGM → 逐句配音导演。
-  # hybrid / agent：统一三段式上下文隔离 + 工具驱动流水线（Phase 1 只读探索 lookup_character / search_official_corpus / search_assets，
-  #   Phase 2 独立上下文写台词 + Linter + 人设 Critic，Phase 3 分镜/配音导演 + 局部演技导演终审；探索失败自动回退 staged）。
-  # single：一次调用写完整剧本；角色提示词很短、想省调用次数时用。
+  # hybrid / agent：当前版本在 StoryWriter 中走同一管线 = staged + Phase 1 只读探索（只用 lookup_character /
+  #   search_official_corpus / search_assets 这 3 个只读工具，不跑旧版 14 工具全程闭环循环）；hybrid 与 agent 行为一致，
+  #   仅结果元数据 pipeline 名称不同。Phase 1 失败时按 agentFallbackToStaged 退回无探索 staged。
+  # single：一次调用写完整剧本（mode: chat 也强制走 single）。
   pipeline: staged
-  agentMaxSteps: 10          # agent 模式最大工具调用轮数（4~32）
-  polishDialogue: true       # staged：对白质量检查未通过时进行外科手术式润色
-  directorReview: false      # staged：分镜与配音导演后追加总导演终审与微调补丁
-  condenseDialogue: true     # staged：台词超长时自动精简到官方句数上限内
-  agentFallbackToStaged: true  # agent 模式超时/未产稿时自动回退到 staged 管线
+  agentMaxSteps: 10          # Phase 1 探索轮数配置（本文件允许 4~32，env: OURNOTES_LLM_AGENT_MAX_STEPS）；
+                             # 注意探索函数内部将轮数再夹在 2~4，故配置 >=4 时实际最多 4 轮（最后一轮强制输出简报、禁用工具）
+  polishDialogue: true       # staged/hybrid/agent：对白质量检查未通过时进行外科手术式润色
+  directorReview: false      # staged/hybrid/agent：分镜与配音导演后追加总导演终审与微调补丁
+  condenseDialogue: true     # staged/hybrid/agent：台词超长时自动精简到官方句数上限内
+  agentFallbackToStaged: true  # 仅 Phase 1 探索失败时退回无探索的 staged 继续写（false = 探索失败直接抛错）；后续阶段失败走原 repair/降级
   directorPlan: false        # 仅 single：先写分镜计划再写剧本
-  voiceDirection: true       # staged：分镜后结合表情/动作/场景生成逐句语音演出方向
-  translateForTts: true      # 台词语言与 TTS 语言不同时，先用 LLM 批量翻译
+  voiceDirection: true       # staged/hybrid/agent：分镜后结合表情/动作/场景生成逐句语音演出方向
+  translateForTts: true      # 台词语言与 TTS 目标语言不同时先用 LLM 批量翻译（env: OURNOTES_LLM_TRANSLATE）；
+                             # 注意 YAML 键在 llm 节下，tts 节没有 translateForTts
   systemPrompt: ""           # 追加给 AI 的额外导演要求
   # 自适应语义检索（RAG，仅 BanG Dream! Our Notes 本域语料）：默认复用 llm.baseUrl / llm.apiKeyEnv，
   # 调用 qwen3-embedding-8b + qwen3-reranker-8b 检索官方剧情与角色卡设定；
@@ -170,15 +206,17 @@ llm:
 # ---------------------------------------------------------------------------
 tts:
   enabled: true
-  # gpt-sovits：POST /tts，权重是服务端全局状态；irodori：OpenAI 兼容 POST /v1/audio/speech，
-  # 每个请求自带参考音频 / LoRA / caption。字段与 MySekaiStoryteller 的 tts 节一致。
+  # gpt-sovits：POST /tts（api_v2），权重是服务端全局状态；irodori：OpenAI 兼容 POST /v1/audio/speech，
+  # 每个请求自带参考音频 / LoRA / caption。字段格式与 SekaiTheater 的 tts 节同源兼容。
   provider: gpt-sovits             # gpt-sovits | irodori（env: OURNOTES_TTS_PROVIDER）
-  baseUrl: http://127.0.0.1:9880   # GPT-SoVITS: 9880；Irodori: 服务根地址（如 :8088，不要带 /v1）
-  apiKeyEnv: ""                    # 服务端需要鉴权时填写环境变量名
-  textLang: ja                     # 合成语言：auto = 跟随剧本；ja / zh / en / ko 会先翻译
+  baseUrl: http://127.0.0.1:9880   # GPT-SoVITS: 9880；Irodori: 服务根地址（如 :8088，不要带 /v1；env: OURNOTES_TTS_BASE_URL）
+  apiKeyEnv: ""                    # 填“环境变量名”而非密钥本身；代码默认 "" = 不带 TTS 密钥（env 改此变量名: OURNOTES_TTS_API_KEY_ENV）
+  # 例如要让请求读取环境变量 OURNOTES_TTS_API_KEY 的值，需设 apiKeyEnv: OURNOTES_TTS_API_KEY（或在 .env/shell 设 OURNOTES_TTS_API_KEY_ENV=OURNOTES_TTS_API_KEY）
+  textLang: auto                   # 代码默认 auto = 跟随剧本语言；GPT-SoVITS 可设 ja/zh/en/ko 强制目标语言；Irodori 目标语言恒为 ja
   promptLang: ja                   # 参考音频的语言
 
-  # 默认音色：没有单独配置的角色都用它。只填 refAudioPath 也可以，但所有角色会是同一个声音。
+  # 默认音色：没有单独配置的角色都用它。只支持 refAudioPath / promptText / promptLang 三个键（多写 caption/loraAdapter/refAudioPaths 会告警忽略）。
+  # 没有单独配置的角色只填 refAudioPath 也可以，但所有角色会是同一个声音。
   # 路径是 GPT-SoVITS 服务端看到的路径，不是本机路径。
   defaultVoice:
     refAudioPath: ""
@@ -199,17 +237,19 @@ tts:
   #     gptWeightsPath: /srv/gpt-sovits/models/tomori.ckpt    # 可选；切换权重时自动串行
   #     sovitsWeightsPath: /srv/gpt-sovits/models/tomori.pth  # 可选
   #     # Irodori 专用字段（provider: irodori 时生效；参考音频路径同样是服务端路径）：
-  #     loraAdapter: /srv/Irodori-TTS/models/LoRA/PJSK/高松灯/lora_adapter
-  #     caption: 落ち着いた、穏やかな口調で話している。
+  #     loraAdapter: /srv/Irodori-TTS/models/LoRA/ournotes/高松灯/lora_adapter
+  #     caption: 落ち着いた、穏やかな口調で話している。   # 表演/韵律描述，不要写性别年龄音色词（会被剥离）
   #     refAudioPaths: [/srv/refs/tomori-1.wav, /srv/refs/tomori-2.wav]   # 多参考，优先于 refAudioPath
-  #     speed: 1.0                    # Irodori 语速；不填用 speedFactor
+  #     speed: 1.0                    # Irodori 语速（常态夹紧在 0.92~1.08）；注意未写 speedFactor 时角色的 speed 也会作为 GSV 语速回退值
   #     numSteps: 40                  # 角色级步数；不填用 tts.irodori.numSteps
+  #     # 以下也可按角色覆盖（voice 级；speakerKv* 不支持 emotions 条目级覆盖）：
+  #     # speakerKvScale: 1.15, speakerKvMinT: 0.9, speakerKvMaxLayers: 0, cfgScaleCaption: 3.0, cfgScaleSpeaker: 5.0
   #     emotions:
   #       - label: 开心喜悦
-  #         refAudioPath: /srv/gpt-sovits/refs/tomori-happy.wav
+  #         refAudioPath: /srv/gpt-sovits/refs/tomori-happy.wav   # Irodori 默认 timbreLockMode: normal 下普通句锁定基础参考音，仅 specialScene 换参考音
   #         promptText: 开心参考音频里说的话
   #         # Irodori 情绪也可以只覆盖语气描述：caption: 明るく、優しい口調で話している。
-  #         # 字段名 emotion 与 MSST 相同，可以写 emotion: 开心喜悦。
+  #         # 字段名 emotion 与 SekaiTheater 相同，可以写 emotion: 开心喜悦（characterName 可代替 name）。
 
   speedFactor: 1.0
   topK: 5
@@ -218,14 +258,18 @@ tts:
   repetitionPenalty: 1.35
   fragmentInterval: 0.3            # 文本分段之间的间隔（秒）
   mediaType: wav
-  timeoutMs: 60000
-  concurrency: 2                   # 没有为角色配置权重时可以并发；配置了权重会自动变成 1
-  retries: 1                       # 单句可重试次数（连接失败 / 5xx）
-  required: false                  # true = 任一句合成失败就让整个任务失败；false = 该句静音并写入 warnings
+  timeoutMs: 60000                 # 单句超时 ms（最小 1000，无 env）
+  concurrency: 2                   # 1~16（无 env）；GPT-SoVITS 任一角色的 config.voices 配置了权重时自动降为 1；Irodori 不降级
+  retries: 1                       # 单句可重试次数（0~5，无 env）：连接失败、超时、HTTP 408/429/5xx、空音频；退避 0.5/1/2/4/8s
+  required: false                  # true = 任一句失败（非日文/缺参考/重试耗尽）直接失败任务；false（默认）= 记入结果 tts 报告的
+                                   # nonJapaneseLines / silentLines（缺参考）/ failedLines（重试耗尽）与对应 *Speakers 数组并打日志，不写入顶层 warnings
 
-  # Irodori 推理默认值：只在 provider: irodori 时生效，字段名与 MSST 的 tts.irodori 相同。
-  # Irodori 只读日文（台词有假名才会送合成），中文剧本会先翻译；没有日文的句子会静音并记入
-  # nonJapaneseLines。它没有 GSV 那种全局权重状态，所以 concurrency 不会被强制降为 1。
+  # Irodori 推理默认值：只在 provider: irodori 时生效，字段名与 SekaiTheater 的 tts.irodori 同源兼容。
+  # Irodori 只读日文：合成文本含假名即视为日文；纯汉字（无假名）句只有在剧本为日文、带 ttsText 或已成功翻译时才送合成，
+  # 否则静音并计入结果 tts.nonJapaneseLines / nonJapaneseSpeakers（tts.required: true 时直接报错）。
+  # 翻译由 llm.translateForTts（默认 true）控制，不是 tts.translateForTts。
+  # AI 生成的纯中文（有汉字但零假名）beat ttsCaption 会被过滤丢弃（见 docs/tts.md）；纯英文等无汉字 caption 不受该规则拦截，
+  # 但 Irodori 表演描述仍强烈建议写日语。Irodori 无 GSV 那种全局权重状态，所以 concurrency 不会被权重强制降为 1。
   irodori:
     model: irodori-tts
     responseFormat: wav            # wav / mp3 / ogg；非 wav 会用 ffmpeg 转存
@@ -234,7 +278,7 @@ tts:
     cfgScaleCaption: 3.0
     cfgScaleSpeaker: 5.0
     durationScale: 1.0
-    speakerKvScale: 1.15           # 早期去噪步音色锁定系数（>1.0 稳定角色音色；0 关闭）
+    speakerKvScale: 1.15           # 早期去噪步音色锁定系数（0~3；0 = 请求中省略 speaker_kv_scale，用服务端默认而非显式关闭服务端逻辑）
     speakerKvMinT: 0.9             # 音色 K/V 锁定起止时间步（默认 0.9，仅锁前 10% 粗音色）
     speakerKvMaxLayers: 0          # 可选：限制 K/V 锁定层数（0 = 服务端默认）
     timbreLockMode: normal         # normal = 常态锁基础参考音色，仅 specialScene 解锁情绪参考；off = 总是允许切换
@@ -243,11 +287,12 @@ tts:
     chunkMinChars: 80
     seed: -1                       # -1 = 每次随机
     defaultLoraAdapter: ""         # 角色没有 loraAdapter 时使用
-    defaultCaption: ""             # 角色没有 caption 时使用
-    emotionLabels: []              # MSST 字段；非空时自动打开 emotion，并并入可选标签
+    defaultCaption: ""             # 角色既无 caption 也无 promptText 时的兜底（顺序：行 ttsCaption > 情绪/预设 caption > 角色 caption > 角色 promptText > defaultCaption；未匹配到命名音色时不走角色 promptText 直接用它）
+    emotionLabels: []              # 兼容字段；非空时自动打开 emotion，并并入可选标签
 
-  # 情绪：让 LLM 给每句挑一个标签，再按角色的 emotions 参考音频或下面的全局预设改变语气。
-  # 没有情绪参考音频时，presets 仍会用 speedFactor / temperature 做出差异。
+  # 情绪：代码默认 enabled: false 且 labels/presets 为空，下面列出的是可直接用的示例值。
+  # 打开 enabled 后：AI 剧本已带 emotion/ttsCaption 时直接沿用、不再调 LLM 判别；只有手写无标签剧本才用 LLM 挑标签
+  # （Irodori 下候选标签会按音色表中实际可用的 caption/参考音频过滤）。再按角色 emotions 或下方 presets 改变语气。
   emotion:
     enabled: false
     labels: [日常平静, 开心喜悦, 温柔亲近, 认真坚定, 关心担忧, 惊讶, 疑惑好奇, 紧张不安, 害羞羞怯, 低落悲伤, 生气恼火, 调侃玩笑]
@@ -261,30 +306,38 @@ tts:
 # ---------------------------------------------------------------------------
 video:
   width: 1300                # 游戏 ADV 视口是 13:6；standard 为 1300x600，render.preset: best 为 1920x886
+                             # GPU YUV 快路径要求整数且 width % 4 === 0、height % 2 === 0（1300x600 与 1920x886 均满足；不满足则回退非 GPU-YUV 管道）
   height: 600
   fps: 30                    # 故事引擎固定 30 步/秒，保持 30
   jpegQuality: 98            # 帧暂存质量，只影响中间文件
-  crf: 20                    # x264 CRF（越小越清晰）
-  preset: veryfast
-  encoder: auto              # auto | nvidia | amd | intel | libx264
-  codec: h264                # h264 | hevc
-  useRustExporter: true      # true = 优先使用 Rust NAPI/CLI 加速混音、抽帧管道与封装（env: OURNOTES_USE_RUST_EXPORTER=0 禁用）
-  captureMode: auto          # auto | webcodecs | pipe（auto 仅在验证硬件编码快速可用时启用 WebCodecs，否则走 image2pipe）
+  crf: 20                    # 质量参数 0~51（软编 -crf；并替换 JS 硬编表中的 NVENC -cq / QSV -global_quality / AMF -qp_i 数值）
+  preset: veryfast           # 软编 -preset（JS 硬编表与 Rust 硬件编码参数使用各自固定 preset）
+  encoder: auto              # 推荐 auto | nvidia | amd | intel | libx264（HEVC 软编自动用 libx265；env: OURNOTES_FFMPEG_ENCODER，别名 OURNOTES_VIDEO_ENCODER）；
+                             # config.js 不做枚举拦截：JS 管道对未识别键回退软编，Rust 编码解析另支持 vaapi/nvenc/qsv/amf/cpu 等
+  codec: h264                # h264 | hevc（未知值仅告警并回退 h264）
+  useRustExporter: true      # true = 优先使用 Rust NAPI/CLI 加速混音、WS 原始帧管道与封装；禁用请设 false 或 env OURNOTES_USE_RUST_EXPORTER=false（或 0）
+                             # 相关 env：OURNOTES_USE_RUST_NAPI=0 禁 NAPI 走 CLI；OURNOTES_USE_RUST_BRIDGE=0 关闭 WS 原始帧桥
+  captureMode: auto          # auto | webcodecs | pipe：auto 在非软渲染/非 Linux NVIDIA 等条件满足且硬件 WebCodecs 测速 <=250ms 时直编；
+                             # webcodecs 跳过上述预筛与测速上限但仍要求 prefer-hardware 可用；pipe 不启用 WebCodecs。
+                             # 未命中或初始化失败按 Rust WS 原始帧管道 -> HTTP raw 管道 -> JPEG 管道回退（旧日志仍写 image2pipe）
   audioBitrate: 192k
   maxDurationSec: 600        # 单条视频最大游戏时长
-  audioSampleRate: 48000
-  watermark: ""              # 可选文字水印
-  ffmpegPath: ""             # 留空用 ffmpeg-static；也可设 OURNOTES_FFMPEG
+  audioSampleRate: 48000      # 混音 WAV 采样率（默认 48000，最小 8000；影响最终混音重建采样率）
+  watermark: ""              # 可选文字水印（设置水印会禁用 WebCodecs、Rust WS raw pipe 与 HTTP raw pipe，走普通 JPEG 帧管道）
+  ffmpegPath: ""             # 留空用 ffmpeg-static；也可设 env OURNOTES_FFMPEG
 
 # ---------------------------------------------------------------------------
 # 无头浏览器渲染
 # ---------------------------------------------------------------------------
 render:
-  preset: standard           # standard (1300x600) | best (1920x886)
-  gpu: false                 # false = SwiftShader 软件渲染，跨机器结果一致；true 用 GPU
+  preset: standard           # standard (1300x600) | best (1920x886)（env: OURNOTES_RENDER_PRESET）
+  gpu: false                 # false = SwiftShader 软件渲染，跨机器结果一致；true 用 GPU（env: OURNOTES_RENDER_GPU）
+                             # 注意 OURNOTES_GPU_PROFILE=intel|nvidia 只在 Linux 自动把 render.gpu 置 true 并补默认 Vulkan chromeArgs；
+                             # Windows/macOS 用 GPU profile 只改编码器，要 GPU 渲染需显式设 OURNOTES_RENDER_GPU=true。
   chrome: ""                 # Chrome/Chromium/Edge 可执行文件；留空自动查找（env: OURNOTES_CHROME）
-  chromeArgs: []             # 额外 Chrome 启动参数；Linux + NVIDIA 无头渲染用 [--use-angle=vulkan]
-  core: ""                   # Live2D Cubism Core 本地路径或 URL；留空用 Live2D 官方 CDN
+  chromeArgs: []             # 额外 Chrome 启动参数（env: OURNOTES_CHROME_ARGS，按空白字符拆分后整体替换数组——含空格的单个参数会被拆开）
+                             # Linux + Intel/NVIDIA 用 GPU profile 默认会带 ANGLE Vulkan 参数，也可手写 ["--use-angle=vulkan"]
+  core: ""                   # Live2D Cubism Core 本地路径或 URL；留空用 Live2D 官方 CDN（env: OURNOTES_CORE）
                              # fetch-story 会存到 <site>/vendor/，可直接指向它
   motionsync: ""             # 可选 MotionSync Core；直接渲染站点剧情时用于语音口型
   taskTimeoutMs: 1800000     # 单次渲染墙钟上限
@@ -294,7 +347,7 @@ render:
 # 队列与产物
 # ---------------------------------------------------------------------------
 queue:
-  concurrency: 1             # 同时执行的完整任务数（AI 编写 + TTS + 渲染 + 编码）
+  concurrency: 1             # 同时执行的完整任务数（AI 编写 + TTS + 渲染 + 编码；env: OURNOTES_QUEUE_CONCURRENCY）
   maxSize: 20                # 排队上限
   taskTimeoutMs: 3600000     # 任务开始执行后的墙钟上限
   retentionMs: 3600000       # 已完成任务在内存中的保留时间

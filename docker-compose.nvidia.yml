@@ -1,5 +1,5 @@
 # =============================================================================
-# ournotes-player — NVIDIA GPU Hardware Acceleration Overlay
+# NotesTheater — NVIDIA GPU Hardware Acceleration Overlay
 # =============================================================================
 # Prerequisites: NVIDIA Container Toolkit installed on the host.
 # Usage:
@@ -7,7 +7,7 @@
 # =============================================================================
 
 services:
-  ournotes-player:
+  notes-theater:
     environment:
       OURNOTES_GPU_PROFILE: nvidia
       OURNOTES_GPU_MODE: nvidia

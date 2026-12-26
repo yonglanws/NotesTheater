@@ -34,8 +34,9 @@ test("docker-compose base and GPU overlays parse cleanly and align service/init/
   const nvidia = yaml.load(readRoot("docker-compose.nvidia.yml"));
   const intel = yaml.load(readRoot("docker-compose.intel.yml"));
 
-  assert.ok(base?.services?.["ournotes-player"]);
-  const svc = base.services["ournotes-player"];
+  assert.ok(base?.services?.["notes-theater"]);
+  const svc = base.services["notes-theater"];
+  assert.equal(svc.image, "notes-theater:latest");
   assert.equal(svc.init, true);
   assert.equal(svc.shm_size, "2gb");
   assert.equal(svc.stop_grace_period, "150s");
@@ -46,14 +47,14 @@ test("docker-compose base and GPU overlays parse cleanly and align service/init/
   assert.ok(Array.isArray(svc.volumes) && svc.volumes.some((v) => String(v).includes("/app/cache")));
 
   // NVIDIA overlay
-  const nvSvc = nvidia?.services?.["ournotes-player"];
+  const nvSvc = nvidia?.services?.["notes-theater"];
   assert.ok(nvSvc);
   assert.equal(nvSvc.environment.OURNOTES_GPU_PROFILE, "nvidia");
   assert.equal(nvSvc.deploy.resources.reservations.devices[0].driver, "nvidia");
   assert.ok(nvSvc.deploy.resources.reservations.devices[0].capabilities.includes("video"));
 
   // Intel overlay
-  const inSvc = intel?.services?.["ournotes-player"];
+  const inSvc = intel?.services?.["notes-theater"];
   assert.ok(inSvc);
   assert.equal(inSvc.environment.OURNOTES_GPU_PROFILE, "intel");
   assert.ok(inSvc.devices.includes("/dev/dri:/dev/dri"));

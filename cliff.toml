@@ -9,8 +9,8 @@ All notable changes to this package. Versions follow [Semantic Versioning](https
 body = """
 {% if version %}\
 ## [{{ version | trim_start_matches(pat="v") }}]\
-{% if previous.version %}(https://github.com/empty-sekai/ournotes-player/compare/{{ previous.version }}..{{ version }})\
-{% else %}(https://github.com/empty-sekai/ournotes-player/releases/tag/{{ version }}){% endif %} \
+{% if previous.version %}(https://github.com/yonglanws/NotesTheater/compare/{{ previous.version }}..{{ version }})\
+{% else %}(https://github.com/yonglanws/NotesTheater/releases/tag/{{ version }}){% endif %} \
 — {{ timestamp | date(format="%Y-%m-%d") }}
 {% else %}\
 ## [unreleased]
