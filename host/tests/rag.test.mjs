@@ -5,7 +5,7 @@ import zlib from "node:zlib";
 import { test } from "node:test";
 import { loadConfig } from "../config.js";
 import { loadDefaultPersonas } from "../ai/personas.js";
-import { EmbeddingClient, OURNOTES_EMBED_QUERY_INSTRUCT } from "../rag/embeddingClient.js";
+import { EmbeddingClient, EmbeddingError, OURNOTES_EMBED_QUERY_INSTRUCT } from "../rag/embeddingClient.js";
 import { RerankClient, calibrateRerankScores } from "../rag/rerankClient.js";
 import {
   RAG_DOMAIN, SQ8_MAGIC, SQ8_QUANT_TYPE, SQ8_VERSION, Sq8VectorStore, cacheSubdirName,
@@ -122,6 +122,66 @@ test("EmbeddingClient auto-applies Ournotes Instruct on queries for qwen3-embedd
     // Second identical query hits LRU cache.
     await client.embed(["雨天的练习室"], { isQuery: true });
     assert.equal(calls.length, 2);
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+});
+
+test("EmbeddingClient retries retryable 5xx/429, never retries 4xx like 401, and never retries after external abort", async () => {
+  const realFetch = globalThis.fetch;
+  try {
+    // 1. HTTP 500 once then 200 -> succeeds with 2 requests (default retries = 1).
+    let calls500 = 0;
+    globalThis.fetch = async () => {
+      calls500++;
+      if (calls500 === 1) return new Response("server error", { status: 500 });
+      return new Response(JSON.stringify({ data: [{ index: 0, embedding: [3, 4] }], usage: { total_tokens: 5 } }), { status: 200 });
+    };
+    const okClient = new EmbeddingClient(
+      { enabled: true, baseUrl: "http://127.0.0.1:8000/v1", model: "bge-m3", retries: 1 },
+      { apiKey: "k", logger: quietLogger() },
+    );
+    const r500 = await okClient.embed(["雨"], { isQuery: false });
+    assert.equal(calls500, 2);
+    assert.equal(r500.vectors.length, 1);
+    assert.ok(Math.abs(r500.vectors[0][1] - 0.8) < 1e-6);
+
+    // 2. HTTP 401 with retries=2 -> non-retryable, exactly 1 request.
+    let calls401 = 0;
+    globalThis.fetch = async () => {
+      calls401++;
+      return new Response("unauthorized", { status: 401 });
+    };
+    const authClient = new EmbeddingClient(
+      { enabled: true, baseUrl: "http://127.0.0.1:8000/v1", model: "bge-m3", retries: 2 },
+      { apiKey: "bad", logger: quietLogger() },
+    );
+    await assert.rejects(
+      () => authClient.embed(["雨"], { isQuery: false }),
+      (e) => e instanceof EmbeddingError && e.status === 401 && e.retryable === false,
+    );
+    assert.equal(calls401, 1, "401 never retries");
+
+    // 3. External abort during retry backoff sleep -> rejects promptly with signal.reason and no further requests.
+    let callsAbort = 0;
+    globalThis.fetch = async () => {
+      callsAbort++;
+      return new Response("busy", { status: 429 });
+    };
+    const abortClient = new EmbeddingClient(
+      { enabled: true, baseUrl: "http://127.0.0.1:8000/v1", model: "bge-m3", retries: 3 },
+      { apiKey: "k", logger: quietLogger() },
+    );
+    const controller = new AbortController();
+    const reason = new Error("job cancelled by operator");
+    setTimeout(() => controller.abort(reason), 30);
+    const t0 = Date.now();
+    await assert.rejects(
+      () => abortClient.embed(["雨"], { isQuery: false, signal: controller.signal }),
+      (e) => e === reason,
+    );
+    assert.ok(Date.now() - t0 < 250, "external abort rejects immediately instead of sleeping 300ms backoff");
+    assert.equal(callsAbort, 1, "external abort never issues a retry request");
   } finally {
     globalThis.fetch = realFetch;
   }
@@ -434,6 +494,10 @@ test("CanonRetriever runs two-stage RRF + rerank fusion, +/-1 adjacent context e
   assert.equal(fb.mode, "hybrid");
   assert.equal(fb.rerankMode, "fallback");
   assert.ok(fb.selectedCount >= 1);
+  assert.ok(
+    Object.values(fb.sections).some((list) => Array.isArray(list) && list.length > 0),
+    "rerank failure still returns non-empty Stage-1 fused sections",
+  );
 });
 
 test("CanonRetriever supports cross-lingual CN->JP recall, drill-down API, cache pruning, and strict AbortSignal", async () => {
