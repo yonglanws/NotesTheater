@@ -9,6 +9,7 @@ import { prepareScript } from "../ai/storyWriter.js";
 import { QueueFullError, TaskCancelledError, TaskTimeoutError } from "../queue/taskQueue.js";
 import { PipelineError } from "../pipeline.js";
 import { validateFfmpeg } from "../render/ffmpeg.js";
+import { cleanupStaleJobDirs, STALE_JOB_MAX_AGE_MS } from "../render/pageServer.js";
 import { HttpError, readJson, safeName, sendJson } from "./http.js";
 
 const version = (() => {
@@ -62,7 +63,7 @@ export class ApiServer {
     this.llm = llm;
     this.logger = logger;
     this.startedAt = Date.now();
-    this.cleanupStats = { lastRun: null, removed: 0, freedBytes: 0, totalRuns: 0 };
+    this.cleanupStats = { lastRun: null, removed: 0, freedBytes: 0, removedJobDirs: 0, failedJobDirs: 0, totalRuns: 0 };
     this._rateLimitBuckets = new Map();
     this.server = http.createServer((req, res) => this._handle(req, res).catch((e) => this._fail(res, e)));
     this.cleanupTimer = setInterval(() => this.cleanup().catch((e) => this.logger.warn?.(`cleanup: ${e.message}`)),
@@ -77,6 +78,10 @@ export class ApiServer {
         this.server.removeListener("error", reject);
         const a = this.server.address();
         this.logger.info?.(`API listening on http://${a.address}:${a.port}`);
+        // Sweep stale <output>/jobs/<id> subdirectories older than 24h at startup (non-blocking, never top-level files).
+        void cleanupStaleJobDirs(path.join(this.config.paths.output, "jobs"), {
+          maxAgeMs: STALE_JOB_MAX_AGE_MS, logger: this.logger,
+        }).catch((e) => this.logger.warn?.(`startup stale jobs cleanup: ${e.message}`));
         resolve(a);
       });
     });
@@ -449,7 +454,18 @@ export class ApiServer {
         } catch { /* raced */ }
       }
     }
+    let removedJobDirs = 0, failedJobDirs = 0;
+    try {
+      const jr = await cleanupStaleJobDirs(path.join(this.config.paths.output, "jobs"), {
+        maxAgeMs: STALE_JOB_MAX_AGE_MS, logger: this.logger,
+      });
+      removedJobDirs = jr.removed;
+      failedJobDirs = jr.failed;
+    } catch (e) {
+      this.logger?.warn?.(`stale jobs cleanup: ${e.message}`);
+    }
     this.cleanupStats = { lastRun: new Date().toISOString(), removed, freedBytes,
+                          removedJobDirs, failedJobDirs,
                           totalRuns: this.cleanupStats.totalRuns + 1 };
     return { removed, freedBytes, ...this.cleanupStats };
   }

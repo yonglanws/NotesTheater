@@ -44,6 +44,47 @@ const JW = /^[a-z0-9][a-z0-9-]{2,80}$/;
 // A warm entry nobody is waiting on any more (its page never connected, or its delivery was never polled) is
 // evicted by the sweep in registerWarm once it is this old. Entries with a live waiter are never evicted.
 const WARM_TTL_MS = 5 * 60 * 1000;
+// Default minimum age before an unreferenced output/jobs/<id> subdirectory is swept as stale. 24h is far above any
+// N job timeout (queue.taskTimeoutMs default 1h), and active job ids passed in `activeIds` are always skipped.
+export const STALE_JOB_MAX_AGE_MS = 24 * 60 * 60 * 1000;
+
+// Removes only stale child directories directly under `jobsDir` (never files/symlinks, never escaping jobsDir).
+// Individual removal failures only warn and never reject startup.
+export const cleanupStaleJobDirs = async (jobsDir, {
+  maxAgeMs = STALE_JOB_MAX_AGE_MS, activeIds = null, now = Date.now(), logger = null,
+} = {}) => {
+  if (!jobsDir || !String(jobsDir).trim()) return { removed: 0, failed: 0, dir: "" };
+  const root = path.resolve(jobsDir);
+  const limitMs = Number.isFinite(maxAgeMs) && maxAgeMs > 0 ? maxAgeMs : STALE_JOB_MAX_AGE_MS;
+  const cutoff = now - limitMs;
+  const active = activeIds instanceof Set ? activeIds : new Set(activeIds || []);
+  let entries;
+  try {
+    entries = await fs.promises.readdir(root, { withFileTypes: true });
+  } catch (err) {
+    if (err?.code === "ENOENT") return { removed: 0, failed: 0, dir: root };
+    logger?.warn?.(`cleanupStaleJobDirs: readdir failed: ${err?.message || err}`);
+    return { removed: 0, failed: 1, dir: root };
+  }
+  let removed = 0, failed = 0;
+  for (const entry of entries) {
+    if (!entry.isDirectory()) continue; // plain files and symlinks are never removed
+    const child = path.resolve(root, entry.name);
+    if (child === root || path.dirname(child) !== root) continue;
+    if (active.has(entry.name)) continue;
+    try {
+      const st = await fs.promises.stat(child);
+      if (st.mtimeMs >= cutoff) continue;
+      await fs.promises.rm(child, { recursive: true, force: true, maxRetries: 3, retryDelay: 200 });
+      removed++;
+    } catch (err) {
+      failed++;
+      logger?.warn?.(`cleanupStaleJobDirs: could not remove stale job dir ${entry.name}: ${err?.message || err}`);
+    }
+  }
+  return { removed, failed, dir: root };
+};
+
 let bridgeRefCount = 0;
 const SOUND_EXT = new Set(["wav", "m4a", "mp3", "flac", "ogg", "aac", "opus", "bin"]);
 const FONT_EXT_FORMAT = new Map([
@@ -518,6 +559,22 @@ export const createPageServer = ({ site = "", files = new Map(), core = CUBISM_C
   // an idle socket just as Chrome picks it for the next upload, which fetch reports as "Failed to fetch" (observed
   // once in production, eight minutes into a render). Keep the socket far longer than any frame gap; headers must stay
   // above keep-alive so Node does not cut the connection while a request is being read.
+  const removeJob = async (job) => {
+    if (!job) return;
+    if (job.mp4Handle) {
+      // Let already-chained writes finish, then await close BEFORE clearing handles so callers can safely rm job.dir.
+      if (job.mp4WriteChain) { try { await job.mp4WriteChain; } catch { /* chain already catches */ } }
+      const handle = job.mp4Handle;
+      try { await handle.close(); } catch { /* already closed */ }
+      job.mp4Handle = null;
+    }
+    jobs.delete(job.id);
+    // The caller still holds the job handle: drop the overlay files and config now so a finished render's story
+    // buffers are not pinned until that handle goes out of scope.
+    job.files = null;
+    job.config = null;
+  };
+
   server.keepAliveTimeout = 120000;
   server.headersTimeout = 125000;
   server.on("error", reject);
@@ -600,16 +657,9 @@ export const createPageServer = ({ site = "", files = new Map(), core = CUBISM_C
           },
         };
       },
-      removeJob(job) {
-        if (job?.mp4Handle) {
-          try { void job.mp4Handle.close().catch(() => {}); } catch { /* ignore */ }
-          job.mp4Handle = null;
-        }
-        jobs.delete(job.id);
-        // The caller still holds the job handle: drop the overlay files and config now so a finished render's story
-        // buffers are not pinned until that handle goes out of scope.
-        job.files = null;
-        job.config = null;
+      removeJob,
+      cleanupStaleJobs({ maxAgeMs = STALE_JOB_MAX_AGE_MS } = {}) {
+        return cleanupStaleJobDirs(jobsDir, { maxAgeMs, activeIds: new Set(jobs.keys()), logger });
       },
       close() {
         if (acquiredBridge) {
@@ -629,19 +679,10 @@ export const createPageServer = ({ site = "", files = new Map(), core = CUBISM_C
           rec.waiterRes = null;
         }
         warms.clear();
-        // Jobs that were never removed: close their MP4 handles and release the overlay files / config they pin.
-        const closing = [];
-        for (const job of jobs.values()) {
-          if (job.mp4Handle) {
-            try { closing.push(job.mp4Handle.close().catch(() => {})); } catch { /* ignore */ }
-            job.mp4Handle = null;
-          }
-          job.files = null;
-          job.config = null;
-        }
-        jobs.clear();
+        // Reuse removeJob for jobs never removed: close handles, release files/config and drop from jobs map.
+        const closing = Promise.allSettled([...jobs.values()].map((job) => removeJob(job)));
         return new Promise((r) => { server.closeAllConnections(); server.close(() => r()); })
-          .then(() => Promise.allSettled(closing));
+          .then(() => closing);
       },
       server,
     });

@@ -3,7 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { test } from "node:test";
 import { sdfTexels } from "../../src/story/browser-font.js";
-import { clearFontRoutesCache, createPageServer } from "../render/pageServer.js";
+import { cleanupStaleJobDirs, clearFontRoutesCache, createPageServer, STALE_JOB_MAX_AGE_MS } from "../render/pageServer.js";
 import { quietLogger, tmpDir } from "./helpers.mjs";
 
 test("the page server serves the base site, the overlay, and package modules only", async () => {
@@ -231,5 +231,104 @@ test("per-job site overlay isolates job.files and warm endpoint delivers jobId o
   } finally {
     clearFontRoutesCache();
     await server.close();
+  }
+});
+
+test("pageServer.removeJob awaits mp4Handle.close() before resolving so job.dir is removed only afterwards", async () => {
+  const output = tmpDir("ournotes-page-close-");
+  const server = await createPageServer({ core: "", outputDir: output, logger: quietLogger() });
+  let closedOnce = false;
+  try {
+    const job = server.createJob({ jobId: "job-close-order", manifest: "/site/x.json" });
+    fs.writeFileSync(path.join(job.dir, "handle-marker.txt"), "locked");
+    const order = [];
+    job.mp4Handle = {
+      close: async () => {
+        order.push("close:start");
+        await new Promise((r) => setTimeout(r, 40));
+        assert.equal(fs.existsSync(job.dir), true, "job.dir still exists while mp4Handle.close is pending");
+        order.push("close:end");
+      },
+    };
+    job.files = new Map([["f", Buffer.from("x")]]);
+    job.config = { keep: true };
+
+    await server.removeJob(job);
+    order.push("removeJob:resolved");
+    assert.deepEqual(order, ["close:start", "close:end", "removeJob:resolved"]);
+    assert.equal(job.mp4Handle, null);
+    assert.equal(job.files, null);
+    assert.equal(job.config, null);
+    await fs.promises.rm(job.dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+    assert.equal(fs.existsSync(job.dir), false, "job.dir removed cleanly once close has completed");
+
+    // pageServer.close() reuses removeJob via Promise.allSettled and also waits for slow handle closes.
+    const j2 = server.createJob({ jobId: "job-close-all" });
+    let j2Closed = false;
+    j2.mp4Handle = { close: async () => { await new Promise((r) => setTimeout(r, 30)); j2Closed = true; } };
+    await server.close();
+    closedOnce = true;
+    assert.equal(j2Closed, true, "pageServer.close resolved after j2.mp4Handle.close finished");
+    assert.equal(j2.mp4Handle, null);
+  } finally {
+    if (!closedOnce) await server.close();
+    fs.rmSync(output, { recursive: true, force: true });
+  }
+});
+
+test("cleanupStaleJobDirs and pageServer.cleanupStaleJobs remove only stale non-active child directories", async (t) => {
+  const root = tmpDir("ournotes-stale-jobs-");
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const jobsDir = path.join(root, "jobs");
+  fs.mkdirSync(jobsDir, { recursive: true });
+  const oldDate = new Date(Date.now() - 48 * 3600 * 1000);
+  const backdate = (p) => fs.utimesSync(p, oldDate, oldDate);
+  const mkDirWithFile = (name) => {
+    const d = path.join(jobsDir, name);
+    fs.mkdirSync(d, { recursive: true });
+    fs.writeFileSync(path.join(d, "video.mp4"), "partial");
+    return d;
+  };
+
+  const activeOld = mkDirWithFile("active-old");
+  const staleOld = mkDirWithFile("stale-old");
+  const freshDir = mkDirWithFile("fresh-new");
+  const plainFile = path.join(jobsDir, "stray.mp4");
+  fs.writeFileSync(plainFile, "top");
+  backdate(activeOld); backdate(staleOld); backdate(plainFile);
+
+  const res = await cleanupStaleJobDirs(jobsDir, {
+    maxAgeMs: STALE_JOB_MAX_AGE_MS, activeIds: new Set(["active-old"]), logger: quietLogger(),
+  });
+  assert.equal(res.removed, 1);
+  assert.equal(res.failed, 0);
+  assert.equal(fs.existsSync(staleOld), false, "48h-old unreferenced job directory removed");
+  assert.equal(fs.existsSync(activeOld), true, "active id skipped even with old mtime");
+  assert.equal(fs.existsSync(freshDir), true, "fresh job directory kept");
+  assert.equal(fs.existsSync(plainFile), true, "plain files inside jobsDir are not deleted by job dir sweep");
+  const missing = await cleanupStaleJobDirs(path.join(root, "does-not-exist"), { logger: quietLogger() });
+  assert.deepEqual({ removed: missing.removed, failed: missing.failed }, { removed: 0, failed: 0 });
+
+  // Instance method protects jobs currently in pageServer's jobs Map.
+  const out2 = path.join(root, "out2");
+  fs.mkdirSync(out2, { recursive: true });
+  const ps = await createPageServer({ core: "", outputDir: out2, logger: quietLogger() });
+  try {
+    const liveJob = ps.createJob({ jobId: "active-live" });
+    backdate(liveJob.dir); // backdate AFTER createJob created its children
+    const orphanStale = path.join(ps.jobsDir, "orphan-stale");
+    fs.mkdirSync(orphanStale, { recursive: true });
+    backdate(orphanStale);
+    const orphanFresh = path.join(ps.jobsDir, "orphan-fresh");
+    fs.mkdirSync(orphanFresh, { recursive: true });
+
+    const r2 = await ps.cleanupStaleJobs({ maxAgeMs: STALE_JOB_MAX_AGE_MS });
+    assert.equal(r2.removed, 1);
+    assert.equal(r2.failed, 0);
+    assert.equal(fs.existsSync(orphanStale), false);
+    assert.equal(fs.existsSync(orphanFresh), true);
+    assert.equal(fs.existsSync(liveJob.dir), true, "job still in pageServer jobs Map is protected");
+  } finally {
+    await ps.close();
   }
 });

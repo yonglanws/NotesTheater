@@ -848,11 +848,12 @@ export class Renderer {
         try { await browser?.close(); } catch { /* already gone */ }
       }
       if (job) {
-        try { pageServer.removeJob(job); } catch { /* gone */ }
+        try { await pageServer.removeJob(job); } catch { /* gone */ }
       }
       this._releasePageServer(serverEntry);
       if (job && !keepFramesEnabled()) {
-        try { await fs.promises.rm(job.dir, { recursive: true, force: true }); } catch { /* locked */ }
+        try { await fs.promises.rm(job.dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }); }
+        catch (err) { this.logger?.debug?.(`job dir cleanup deferred: ${err?.message || err}`); }
       }
     }
   }
@@ -898,9 +899,10 @@ export class Renderer {
       throw e;
     } finally {
       try { await browser?.close(); } catch { /* gone */ }
-      try { pageServer.removeJob(job); } catch { /* gone */ }
+      try { await pageServer.removeJob(job); } catch { /* gone */ }
       try { await pageServer.close(); } catch { /* gone */ }
-      try { await fs.promises.rm(job.dir, { recursive: true, force: true }); } catch { /* locked */ }
+      try { await fs.promises.rm(job.dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }); }
+      catch (err) { this.logger?.debug?.(`smoke job dir cleanup deferred: ${err?.message || err}`); }
     }
   }
 }

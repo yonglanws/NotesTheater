@@ -238,14 +238,25 @@ test("cleanup removes outputs older than the retention window", async () => {
   fs.writeFileSync(old, "old");
   const then = new Date(Date.now() - 2 * 3600 * 1000);
   fs.utimesSync(old, then, then);
+  const staleJobDir = path.join(output, "jobs", "stale-orphan-job");
+  fs.mkdirSync(staleJobDir, { recursive: true });
+  fs.writeFileSync(path.join(staleJobDir, "video.mp4"), "partial");
+  const day2 = new Date(Date.now() - 48 * 3600 * 1000);
+  fs.utimesSync(staleJobDir, day2, day2);
+  const freshJobDir = path.join(output, "jobs", "fresh-running-job");
+  fs.mkdirSync(freshJobDir, { recursive: true });
   const s = await makeServer({ output });
   s.config.queue.outputMaxAgeHours = 1;
   try {
     const r = await json(await fetch(`${s.base}/api/v1/cleanup`, { method: "POST" }));
     assert.equal(r.body.removed, 1);
     assert.equal(fs.existsSync(old), false);
+    assert.equal(r.body.removedJobDirs, 1, "stale job subdirectories swept without inflating top-level removed count");
+    assert.equal(fs.existsSync(staleJobDir), false);
+    assert.equal(fs.existsSync(freshJobDir), true);
   } finally {
     await stop(s);
+    fs.rmSync(output, { recursive: true, force: true });
   }
 });
 
