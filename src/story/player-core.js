@@ -205,7 +205,8 @@ export class StoryPlayerCore {
   // AdvPlayerModel.CalcDuration
   calcDuration(duration, def = 0) {
     if (this.shortcut) return 0;
-    const d = duration ? Math.max(duration, 0) : def;
+    // Only finite numbers are explicit durations: explicit 0 means "instant" (0), while missing/NaN/Infinity falls back to def.
+    const d = typeof duration === "number" && Number.isFinite(duration) ? Math.max(0, duration) : def;
     return d / this.speedRate();
   }
 

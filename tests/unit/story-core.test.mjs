@@ -143,12 +143,35 @@ test("StoryCharacters: TargetName-TargetAssetIndex keys, the first model of a ke
   assert.equal(cs.get(""), undefined); assert.equal(cs.get("tomori"), undefined);
 });
 
-test("calcDuration: speed rate and shortcut", () => {
+test("calcDuration: speed rate, shortcut, and explicit duration 0 vs non-finite fallback", () => {
   const { core } = makeStory([]);
-  assert.equal(core.calcDuration(2, 0), 2); assert.equal(core.calcDuration(0, 0.5), 0.5); assert.equal(core.calcDuration(-1, 3), 0);
+  assert.equal(core.calcDuration(2, 0), 2);
+  assert.equal(core.calcDuration(0, 0.5), 0, "explicit duration 0 is honored as 0, not replaced by default");
+  assert.equal(core.calcDuration(-1, 3), 0, "negative duration clamps to 0");
+  assert.equal(core.calcDuration(undefined, 0.5), 0.5);
+  assert.equal(core.calcDuration(null, 0.5), 0.5);
+  assert.equal(core.calcDuration(NaN, 0.5), 0.5);
+  assert.equal(core.calcDuration(Infinity, 0.5), 0.5);
+  assert.equal(core.calcDuration(-Infinity, 0.5), 0.5);
+  assert.equal(core.calcDuration("0.2", 0.5), 0.5, "non-number values fall back to default");
   core.playbackSpeed = 20; assert.equal(core.calcDuration(2, 0), 1);
+  assert.equal(core.calcDuration(0, 0.5), 0, "explicit 0 stays 0 after speed scaling");
   core.playbackSpeed = 15; assert.equal(core.calcDuration(3, 0), 2);
   core.shortCutIndex = 4; assert.equal(core.calcDuration(3, 0), 0);
+});
+
+test("Flash command passes omitted Duration to calcDuration default 0.3 while explicit 0 stays 0", async () => {
+  const { Flash } = await import("../../src/story/commands/flash.js");
+  const seen = [];
+  const p = {
+    ctx: { ui: { flash: async (sec) => { seen.push(sec); } } },
+    calcDuration(d, def = 0) { return typeof d === "number" && Number.isFinite(d) ? Math.max(0, d) : def; },
+    noWait(_c, task) { return task; },
+  };
+  await Flash({ cmd: "Flash" }, p);
+  await Flash({ cmd: "Flash", Duration: 0 }, p);
+  await Flash({ cmd: "Flash", Duration: 0.8 }, p);
+  assert.deepEqual(seen, [0.3, 0, 0.8]);
 });
 
 test("GetBlockingSeconds", () => {
