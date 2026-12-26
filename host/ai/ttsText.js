@@ -158,7 +158,14 @@ export const alignScriptTtsEmotionsAndCaptions = (doc, { prompt = "" } = {}) => 
     const tone = classifyLineTone(text);
     const prev = prevBySpeaker.get(speaker) || null;
     let emotion = typeof beat.emotion === "string" ? beat.emotion.trim() : "";
-    let caption = typeof beat.ttsCaption === "string" ? sanitizeIrodoriCaption(beat.ttsCaption) : "";
+    let caption = typeof beat.ttsCaption === "string"
+      ? sanitizeIrodoriCaption(beat.ttsCaption, { requireKanaForCjk: true })
+      : "";
+    if (typeof beat.ttsCaption === "string" && beat.ttsCaption && !caption) {
+      // Cleared non-Japanese caption: drop it so synthesis falls back to voice/emotion fallbackCaption (or omits).
+      delete beat.ttsCaption;
+      updated += 1;
+    }
 
     // 1. Prevent stale sadness/crying carryover onto light teasing or cheerful banter.
     if ((emotion === "悲伤" || emotion === "哭泣" || emotion === "难过") && (tone.lightTease || tone.happy) && !tone.sad) {
@@ -188,11 +195,11 @@ export const alignScriptTtsEmotionsAndCaptions = (doc, { prompt = "" } = {}) => 
     // 3. Reconcile contradictory ttsCaption against emotion/line tone.
     if (caption) {
       if ((emotion === "开心" || tone.isPositive) && NEGATIVE_CAPTION_RE.test(caption) && !tone.sad && !tone.angry) {
-        caption = tone.lightTease ? "轻快略带打趣地" : "自然柔和地";
+        caption = tone.lightTease ? "軽快で、少し茶化すように" : "自然で柔らかく";
         beat.ttsCaption = caption;
         updated += 1;
       } else if ((tone.angry || tone.sad) && HAPPY_CAPTION_RE.test(caption)) {
-        caption = tone.angry ? "语速略紧地" : "声音低沉轻缓地";
+        caption = tone.angry ? "やや速めのテンポで" : "低めの声で、ゆっくり";
         beat.ttsCaption = caption;
         updated += 1;
       } else if (caption !== beat.ttsCaption) {

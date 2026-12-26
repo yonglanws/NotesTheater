@@ -202,15 +202,15 @@ tts:
 
 在 `VoiceBook.resolveFor` 与 `IrodoriClient.requestBody` 中（已对照代码实测），行级/音色 caption 按以下顺序确定，且**只在 Irodori 后端使用**：
 
-1. 第一优先：beat 上的行级 `ttsCaption`（非空字符串）经 `sanitizeIrodoriCaption(rawLineCaption)`（默认参数清洗，不强制假名）后非空 → 用它。
+1. 第一优先：beat 上的行级 `ttsCaption`（非空字符串）经 `sanitizeIrodoriCaption(rawLineCaption, { requireKanaForCjk: true })`（Irodori 下强制假名过滤）后非空 → 用它。
 2. 否则用 `fallbackCaption`：`pick("caption", v?.caption || v?.promptText || cfg.irodori?.defaultCaption || "")`，展开即：
    - 命中了情绪/预设条目且其 `caption` 非空 → `entry.caption`；
    - 否则角色 `v.caption`（非空）；
    - 否则本角色 `v.promptText`（非空）；
    - 都没有 → 全局 `tts.irodori.defaultCaption`。
-   该 `fallbackCaption` 是否再清洗取决于 `shouldSanitize = isIrodori && (!!rawLineCaption || lockMode === "normal" || specialScene)`：默认 `normal` 模式下会走 `sanitizeIrodoriCaption` 清洗（剥身份词与 120 字/4 分句截断）。
+   Irodori 下该 `fallbackCaption` 也会走 `sanitizeIrodoriCaption(fallbackCaption, { requireKanaForCjk: true })` 清洗（剥身份词、120 字/4 分句截断、含汉字无假名过滤）。
 3. **未命中命名音色（`v === null`，落 `defaultVoice`）时**：`v` 不存在，所以顺序直接变成 `entry.caption`（若命中预设）→ **`tts.irodori.defaultCaption`**——**不会读 `defaultVoice.promptText`**！`defaultVoice.promptText` 只供 GPT-SoVITS 的 `prompt_text` 使用。
-4. 最终在 `requestBody` 写进请求体前，若 `voice.caption` 非空还会再过一次 `sanitizeIrodoriCaption(voice.caption)`（默认参数），非空才写 `irodori.caption`。注意这里和 `resolveFor` 里都用的是**默认参数**（`requireKanaForCjk: false`），所以手写 `voices.yaml` 的中文/无假名 `caption` 不会被这里删掉；但 AI 生成的 `ttsCaption` 在前面阶段已被假名规则过滤过一次（仍可能被下游中文改写绕过，见 [ttsCaption 清洗与非日文过滤](#ttscaption-清洗与非日文过滤)）。
+4. 最终在 `requestBody` 写进请求体前，若 `voice.caption` 非空还会再过一次 `sanitizeIrodoriCaption(voice.caption, { requireKanaForCjk: true })` 作为出口最后防线，非空才写 `irodori.caption`；若行级与 `fallbackCaption` 全被清空，则**请求体里完全不写 `caption` 字段**（让 Irodori 走纯参考音韵律条件，不会收到 `caption: ""`）。不含汉字的纯英文 caption（如 `"calm and warm delivery"`）与带假名的日文（如 `"静かに"`）都会正常保留；含汉字但零假名的纯汉字/中文 caption 会被丢弃。
 
 #### 语速优先级与夹紧（两个后端差异很大）
 
@@ -296,7 +296,7 @@ tts:
 
 ## ttsCaption 清洗与非日文过滤
 
-本节专门说明 `ttsCaption`（AI 为单句写的表演描述文本，beat 字段名是 `ttsCaption`，不是 `voices.yaml` 里的 `caption`）的清洗规则、非日文过滤边界和当前已知缺口。
+本节专门说明 `ttsCaption`（AI 为单句写的表演描述文本，beat 字段名是 `ttsCaption`，不是 `voices.yaml` 里的 `caption`）的清洗规则、非日文过滤边界与发送前收口。
 
 ### 1. `sanitizeIrodoriCaption` 做了什么
 
@@ -316,38 +316,29 @@ tts:
      - 如果某段文字里的假名只出现在刚被第 2 步剥掉的身份词里（剥完假名没了、只剩汉字），它同样会被丢弃——先剥身份词再查假名的顺序是刻意的。
 5. 分句数上限 `maxClauses`（默认最多 **4** 个以 `。、！？!?` 结尾的分句）与总字符上限 `maxChars`（默认 **120** 字）截断：超长时若后半段有 `。` 或 `、` 优先在标点处断句，否则直接硬截断。
 
-### 2. `requireKanaForCjk: true` 在哪 3 个地方生效，丢弃时各是什么表现
+### 2. `requireKanaForCjk: true` 在哪几个地方生效，丢弃时各是什么表现
 
 | 触发位置 | 阶段 | 丢弃时的具体行为 |
 | --- | --- | --- |
 | `storyWriter.js` 的 `normalize`（对 `say` beat 的 `ttsCaption`） | 故事初归一化（`single` 的 `prepareScript`/`generateSingle` 路径和 staged 各归一化点都会调用），**在配音导演 `runVoiceDirection` 之前** | 清洗结果非空才保留/覆盖，为空则**直接 `delete b.ttsCaption`（静默删除，不写 warning）** |
 | `staged.js` 的 `normalizeVoiceDirection`（被 `applyVoiceDirection` 调用） | 配音导演结果应用时（仅 staged/hybrid/agent 管线） | 若清洗前非空、但被假名规则清空，往 `stageWarnings`（最终进生成结果的 `warnings` 数组）push 一条 **`{ code: "nonJapaneseTtsCaption", message: 'line <target.id>: dropped non-Japanese ttsCaption "<清洗后文本>"' }`**；归一化 direction entry 里不写 `ttsCaption`，`applyVoiceDirection` 也不会覆盖 `beat.ttsCaption`（若之前 beat 上还有初归一化存活的 `ttsCaption`，保持原状） |
 | `staged.js` 的 `applyDirectorReviewPatches` | 导演终审补丁（仅当 `llm.directorReview: true` 或请求 `directorReview: true`） | 直接把 `beat.ttsCaption = sanitizeIrodoriCaption(..., { requireKanaForCjk: true })`——**被过滤时赋成空字符串 `""`**（不是 delete 键），**不加 warning**，且仍计入 `touched` / `applied` 补丁条数（从而触发 `storyWriter` 在终审后重跑一次 `postFix`） |
-
-### 3. 哪些地方不做假名过滤
-
-- `ttsText.js` 的 `alignScriptTtsEmotionsAndCaptions`（见下方已知缺口）；
-- `tts.js` 的 `VoiceBook.resolveFor`（行 `ttsCaption` 与 `fallbackCaption` 都用默认参数清洗）；
-- `tts.js` 的 `IrodoriClient.requestBody`（对 `voice.caption` 也是默认参数清洗）。
+| `ttsText.js` 的 `alignScriptTtsEmotionsAndCaptions` | hygiene 自动修复（`validateAndFixStory` → `repairActingHygieneInvariants`） | 先以 `{ requireKanaForCjk: true }` 清洗；被清空的非空 `beat.ttsCaption` 直接 `delete`（不写 warning，计入 `updated`），随后回退到音色 `fallbackCaption` 或省略 |
+| `tts.js` 的 `VoiceBook.resolveFor` 与 `IrodoriClient.requestBody` | TTS 发送组装与出口最后防线 | 行级 `rawLineCaption`、`fallbackCaption` 与出口 `voice.caption` 全部过 `{ requireKanaForCjk: true }`；全空时请求 JSON **省略 `irodori.caption` 键** |
 
 因此：
-- 运维手写在 `voices.yaml` / `tts.voices` 里的 `caption`（以及 `defaultCaption`、`promptText` 回退）**不会被假名规则清掉**——你可以给固定角色写中文或英文控制词（只要服务端接受），只有 AI 生成的 `ttsCaption` 会被前置规则过滤。
-- TTS 发送前的预检只检查朗读正文 `synthText` 是否日文，**从不检查 `caption`**——只要 caption 字符串非空就会放进请求体发给 Irodori。
-- 假名过滤只针对 `ttsCaption` 字段，不影响中文 `emotion` 标签（情绪标签靠 `voices[].emotions` / `presets` 的中文 `label` 匹配）、不影响 `ttsText` 正文、也不影响 GSV 的 `promptText`。
-- 某行的 AI `ttsCaption` 被丢弃后，这行不会因此静音，也不会丢掉音色：它退回 `fallbackCaption`（情绪 `caption` → 角色 `caption` → 角色 `promptText` → `tts.irodori.defaultCaption`），并继续沿用该行的 `emotion` 标签和语速设置。
+- 手写在 `voices.yaml` / `tts.voices` 里的 `caption`（以及 `defaultCaption`、`promptText` 回退）若含汉字但零假名，同样会被 TTS 发送链清掉（省略 `caption` 键走纯参考音）；纯英文（不含汉字）或带假名的日文固定 `caption` 仍会保留。
+- 假名过滤只针对 Irodori `caption`，不影响中文 `emotion` 标签（情绪标签靠 `voices[].emotions` / `presets` 的中文 `label` 匹配）、不影响 `ttsText` 正文、也不影响 GSV 的 `promptText`。
+- 某行的 AI `ttsCaption` 被丢弃后，这行不会因此静音，也不会丢掉音色：它优先退回清洗后仍非空的 `fallbackCaption`（情绪 `caption` → 角色 `caption` → 角色 `promptText` → `tts.irodori.defaultCaption`），若全部为空则不传 `caption`，并继续沿用该行的 `emotion` 标签和语速设置。
 
-### 4. 已知下游缺口：过滤后的 `ttsCaption` 仍可能变成中文（代码未改）
+### 4. hygiene 情绪冲突改写规则（已收口为日文）
 
-`c9e1bdf` 在前面 3 个点加了假名过滤，但 staged 后续的校验循环会执行 `validateAndFixStory` → `repairActingHygieneInvariants`（`officialLinter.js:807`）→ 调用 `host/ai/ttsText.js` 的 `alignScriptTtsEmotionsAndCaptions`：
+`alignScriptTtsEmotionsAndCaptions` 在 `requireKanaForCjk` 清洗之后仍会检查 caption 与台词情绪的冲突（保留既有的正则启发式）：
 
-- 该函数在 `:161` 用**默认参数**（无 `requireKanaForCjk`）清洗 caption；
-- 并且在 `:189-196` 把被它判定为“与台词情绪矛盾”的 caption **硬编码改写成中文短语**：例如 `"轻快略带打趣地"`、`"自然柔和地"`、`"语速略紧地"`、`"声音低沉轻缓地"`——其中 `"声音低沉轻缓地"` 正是本次新增单测里用来断言“应被丢弃的中文样例”！
-- 它的矛盾判定正则会误伤合法日文 caption：`NEGATIVE_CAPTION_RE` 包含单字 `怒`（会命中正常的 `"怒りながら"`），`HAPPY_CAPTION_RE` 包含日文 `楽しそう|嬉しそう|朗らか`（会命中 `"少し楽しそうに"`）。已在内存实测：
-  - 生气台词上的 `"少し楽しそうに、軽く話している。"` 被改写成 `"语速略紧地"`；
-  - 开心台词上的 `"少し怒りながら、抑え気味に話している。"`（因含 `怒` 命中负面正则）被改写成 `"自然柔和地"`。
-- 由于发生在 `normalizeVoiceDirection` **之后**，这些中文短语不会再经过假名过滤；随后 TTS 层 `resolveFor`/`requestBody` 用默认参数清洗也照样保留纯中文，并原样放进 `body.irodori.caption` 发给 Irodori 服务端。
+- `NEGATIVE_CAPTION_RE` 含单字 `怒`（会命中带假名的 `"怒りながら"`），开心/正向台词命中时替换为 `"軽快で、少し茶化すように"`（`lightTease`）或 `"自然で柔らかく"`；
+- `HAPPY_CAPTION_RE` 含日文 `楽しそう|嬉しそう|朗らか`，生气/悲伤台词命中时替换为 `"やや速めのテンポで"`（`angry`）或 `"低めの声で、ゆっくり"`（`sad`）。
 
-建议后续修复方向（本次按边界未改业务代码）：把 `ttsText.js` 这几条替换文案改成自然日语短句，并在 `ttsText.js` 及 `resolveFor`/`requestBody` 统一假名规则。在此之前排查 Irodori 行为异常时，如果发现请求体里 `caption` 是这 4 个固定中文短语之一，就是踩到了这个已知缺口，而不是 `requireKanaForCjk` 没生效。
+这四个内置替换串现在全部是自然日文且含假名，不会再把中文短语送进 Irodori；加上 `resolveFor` 与 `requestBody` 的出口假名过滤，请求体里的 `irodori.caption` 不会再出现纯汉字无假名的中文表演描述。
 
 ## 5. 语言与翻译
 
@@ -479,8 +470,8 @@ API 同步/异步结果与 `.story.json`（API 写的任务 story 包装文件�
 | Irodori 普通句配了情绪参考音频但没生效 | 默认 `timbreLockMode: normal` 在非 `specialScene` 句锁定基础参考音频，情绪 `refAudioPath`/`refAudioPaths` 被忽略（只应用 caption/speed 等）。这是设计行为；要解锁可设 `timbreLockMode: off` 或把该句标为 `specialScene: true`（受 15% / 1 句配额限制） |
 | `speed` 设了 `1.2` 或 `0.8`，实际听起来变化没那么大 / 参数里变成 `1.08` 或 `0.92` | Irodori 常态语速夹紧在 `0.92 ~ 1.08`（`specialScene` 才放宽到 `0.85 ~ 1.18`）。只有 `timbreLockMode: "off"` 且非 `specialScene` 且该行没有写 `ttsSpeed` 时才不夹紧（行级 `ttsSpeed` 在 `normal` 范围外总会先被夹） |
 | `speakerKvScale: 0` 想让服务端收到 0 关闭某功能，结果没传 | 代码对 `speaker_kv_scale` 的条件是 `kvScale > 0` 才发送——设为 `0` 的行为是**省略该请求字段、使用服务端默认值**。这是代码当前行为，文档按此说明 |
-| `ttsCaption` 配置/文档说的过滤没挡住中文，或 `caption` 里出现中文“语速略紧地”等短语 | 已知下游缺口：`ttsText.js` 的 `alignScriptTtsEmotionsAndCaptions` 在 hygiene 阶段会把部分它认为情绪冲突的 caption（含合法日文）改写成内置中文短语且不做假名检查（见上文专节）。另外如果你是在 `voices.yaml` 手写的 `caption`，它本来就不走假名过滤 |
-| `warnings` 里看到 `nonJapaneseTtsCaption` | AI 写的 `ttsCaption` 含汉字但假名区间 `[ぁ-んァ-ヶ]` 字符为 0，在配音导演应用时被丢弃。改让 AI 用带假名的日语写 `ttsCaption`（注意只写 `ー`、`・`、半角片假名或 `ゔ` 不算该区间内的假名）；手写固定 `caption` 放 `voices.yaml` 则不受此过滤限制 |
+| `caption` 里没收到预期写的中文/纯汉字控制词 | Irodori 全链路（`alignScriptTtsEmotionsAndCaptions`、`VoiceBook.resolveFor`、`IrodoriClient.requestBody`）都对“含汉字且无假名”执行过滤：纯中文 caption 会被清掉并回退到 `fallbackCaption`，全空时请求体省略 `caption` 键走纯参考音。想传自定义韵律词请写带假名的日文或不含汉字的纯英文 |
+| `warnings` 里看到 `nonJapaneseTtsCaption` | AI 写的 `ttsCaption` 含汉字但假名区间 `[ぁ-んァ-ヶ]` 字符为 0，在配音导演应用时被丢弃。改让 AI 用带假名的日语写 `ttsCaption`（注意只写 `ー`、`・`、半角片假名或 `ゔ` 不算该区间内的假名） |
 | `Irodori reads Japanese only` / 大量 `nonJapaneseLines` | 行未通过日文判定。确认 `llm.translateForTts` 没关（YAML 在 `llm` 节下，不要写成 `tts.translateForTts`），检查翻译是否失败返回了纯拉丁/纯英文句，或把该行的 `text`/`ttsText` 写成日文 |
 | 中文翻译失败句反而被 Irodori 念成怪音、没算 `nonJapaneseLines` | 已知代码缺陷：`translateLines` 失败返回原文后 `synthesizeStory` 仍把 `translated` 置 `true`，纯汉字无假名中文句会漏过预检发给 Irodori。排查宿主日志里 `tts-translate` 的 warning，修复网关/模型可用性 |
 | 中文台词念得很怪（GPT-SoVITS） | `tts.textLang` 应与音色模型实际语言一致（如日语音色设 `ja`），并确认 `llm.translateForTts` 没被关成 `false`（`textLang: ja` + `translateForTts: false` 会把中文原文标 `ja` 直接硬读） |

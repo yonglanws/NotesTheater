@@ -123,9 +123,12 @@ export class VoiceBook {
 
     const rawLineCaption = typeof options?.ttsCaption === "string" ? options.ttsCaption.trim() : "";
     const fallbackCaption = String(pick("caption", v?.caption || v?.promptText || cfg.irodori?.defaultCaption || "") || "");
-    const shouldSanitize = isIrodori && (!!rawLineCaption || lockMode === "normal" || specialScene);
-    const sanitizedLineCaption = rawLineCaption ? sanitizeIrodoriCaption(rawLineCaption) : "";
-    const caption = sanitizedLineCaption || (shouldSanitize ? sanitizeIrodoriCaption(fallbackCaption) : fallbackCaption);
+    const sanitizedLineCaption = rawLineCaption
+      ? sanitizeIrodoriCaption(rawLineCaption, isIrodori ? { requireKanaForCjk: true } : undefined)
+      : "";
+    const caption = isIrodori
+      ? (sanitizedLineCaption || sanitizeIrodoriCaption(fallbackCaption, { requireKanaForCjk: true }))
+      : (sanitizedLineCaption || fallbackCaption);
 
     // `speed` is Irodori's own field; a preset's speedFactor also drives it so the existing pacing presets keep working.
     const hasLineSpeed = options?.ttsSpeed !== undefined && options?.ttsSpeed !== null && Number.isFinite(Number(options.ttsSpeed));
@@ -405,7 +408,7 @@ export class IrodoriClient {
     else if (singleRef) irodori.ref_wav = singleRef;
     if (voice.loraAdapter) irodori.lora_adapter = voice.loraAdapter;
     if (voice.caption) {
-      const sanitized = sanitizeIrodoriCaption(voice.caption);
+      const sanitized = sanitizeIrodoriCaption(voice.caption, { requireKanaForCjk: true });
       if (sanitized) irodori.caption = sanitized;
     }
     const numSteps = Number(voice.numSteps || d.numSteps || 0);

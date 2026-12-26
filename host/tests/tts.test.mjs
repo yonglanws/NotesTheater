@@ -9,6 +9,8 @@ import {
   normalizeIrodoriSpeechText, sanitizeIrodoriCaption, smoothEmotions, synthesizeStory, translateLines,
 } from "../tts/tts.js";
 import { quietLogger, sineWav, tmpDir } from "./helpers.mjs";
+import { alignScriptTtsEmotionsAndCaptions } from "../ai/ttsText.js";
+import { classifyLineTone } from "../ai/actingSemantics.js";
 
 const wav = (file) => sineWav(file, { seconds: 1 });
 
@@ -746,4 +748,138 @@ test("synthesizeStory uses beat-level Harness voice direction and context-aware 
   assert.deepEqual(grounded, ["燈ちゃん、帰ろう。"]);
   assert.match(capturedSys, /soyo -> tomori: 燈ちゃん/);
   assert.match(capturedSys, /無理しないでね/);
+});
+
+test("alignScriptTtsEmotionsAndCaptions replaces conflicting captions with kana-bearing Japanese and drops Chinese-only ones", () => {
+  const happyText = "太好啦，今天真的特别开心！";
+  const teaseText = "刚才其实是开玩笑的啦，反应好可爱。";
+  const angryText = "闭嘴！别再拿我开玩笑了！";
+  const sadText = "好难过……眼泪根本停不下来。";
+  const tHappy = classifyLineTone(happyText), tTease = classifyLineTone(teaseText);
+  const tAngry = classifyLineTone(angryText), tSad = classifyLineTone(sadText);
+  assert.ok(!tHappy.sad && !tHappy.angry && (tHappy.isPositive || tHappy.happy));
+  assert.ok(tTease.lightTease && !tTease.sad && !tTease.angry);
+  assert.ok(tAngry.angry && !tAngry.sad);
+  assert.ok(tSad.sad && !tSad.angry);
+
+  const doc = {
+    beats: [
+      // Happy beat with kana-bearing negative caption containing 怒 -> conflict branch -> 自然で柔らかく.
+      { say: "a", text: happyText, emotion: "开心", ttsCaption: "少し怒りながら、抑え気味に話している。" },
+      // Teasing beat -> 軽快で、少し茶化すように.
+      { say: "a", text: teaseText, emotion: "开心", ttsCaption: "声が震えて怒り気味" },
+      // Angry beat with happy Japanese caption -> やや速めのテンポで.
+      { say: "b", text: angryText, emotion: "生气", ttsCaption: "楽しそうに笑いながら" },
+      // Sad beat with happy Japanese caption -> 低めの声で、ゆっくり.
+      { say: "b", text: sadText, emotion: "悲伤", ttsCaption: "明るく朗らかな口調" },
+      // Pure Chinese caption has no kana -> cleared entirely (deleted) so fallbackCaption takes over.
+      { say: "a", text: happyText, emotion: "开心", ttsCaption: "声音低沉轻缓地" },
+      // Pure Japanese kanji+kana caption 静かに is preserved as-is.
+      { say: "b", text: "静かに聞いて。", emotion: "平静", ttsCaption: "静かに" },
+      // Pure English caption without Han characters is preserved as-is.
+      { say: "b", text: "Okay.", emotion: "平静", ttsCaption: "calm and warm delivery" },
+    ],
+  };
+  alignScriptTtsEmotionsAndCaptions(doc);
+  const hasKanaStrict = (s) => /[ぁ-んァ-ヶ]/u.test(s);
+  assert.equal(doc.beats[0].ttsCaption, "自然で柔らかく");
+  assert.equal(doc.beats[1].ttsCaption, "軽快で、少し茶化すように");
+  assert.equal(doc.beats[2].ttsCaption, "やや速めのテンポで");
+  assert.equal(doc.beats[3].ttsCaption, "低めの声で、ゆっくり");
+  for (const i of [0, 1, 2, 3]) {
+    const cap = doc.beats[i].ttsCaption;
+    assert.ok(hasKanaStrict(cap), `caption ${cap} contains Japanese kana`);
+    assert.ok(!(/[\p{Script=Han}]/u.test(cap) && !hasKanaStrict(cap)), "never Han-without-kana");
+  }
+  assert.equal(doc.beats[4].ttsCaption, undefined, "Chinese-only caption removed rather than rewritten to Chinese");
+  assert.equal(doc.beats[5].ttsCaption, "静かに");
+  assert.equal(doc.beats[6].ttsCaption, "calm and warm delivery");
+
+  // When a Chinese-only line caption is cleared, VoiceBook falls back to Japanese fallbackCaption with kana.
+  const book = new VoiceBook({
+    provider: "irodori", irodori: { ...irodoriDefaults, timbreLockMode: "normal", defaultCaption: "自然な口調。" },
+    voices: [{ name: "瑞希", refAudioPath: "/ref.wav", caption: "柔らかく話す。" }],
+  });
+  const resolved = book.resolveFor("平静", ["瑞希"], { ttsCaption: doc.beats[4].ttsCaption || "" });
+  assert.equal(resolved.caption, "柔らかく話す。");
+  assert.ok(hasKanaStrict(resolved.caption));
+});
+
+test("IrodoriClient HTTP send omits non-Japanese captions, falls back to kana fallbackCaption, and keeps 静かに / English", async (t) => {
+  const dir = tmpDir("ournotes-irodori-http-");
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const wavFile = path.join(dir, "ok.wav");
+  wav(wavFile);
+  const wavBuf = fs.readFileSync(wavFile);
+  const received = [];
+  const server = http.createServer((req, res) => {
+    let body = "";
+    req.setEncoding("utf8");
+    req.on("data", (c) => { body += c; });
+    req.on("end", () => {
+      received.push(JSON.parse(body));
+      res.writeHead(200, { "content-type": "audio/wav" });
+      res.end(wavBuf);
+    });
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => new Promise((resolve) => server.close(resolve)));
+  const baseUrl = `http://127.0.0.1:${server.address().port}`;
+
+  const makeConfig = (extra = {}) => ({
+    enabled: true, provider: "irodori", baseUrl, textLang: "ja", promptLang: "ja",
+    concurrency: 1, retries: 0, translateForTts: false, timeoutMs: 5000,
+    defaultVoice: { refAudioPath: "/ref.wav" },
+    voices: [{ name: "瑞希", refAudioPath: "/ref.wav", caption: "柔らかく話す。" }],
+    ...extra,
+    irodori: { ...irodoriDefaults, timbreLockMode: "normal", defaultCaption: "", ...(extra.irodori || {}) },
+  });
+  const catalog = { language: "ja", models: [{ id: "m_a", name: "瑞希" }] };
+  const scriptWithCaption = (ttsCaption) => ({
+    language: "ja", cast: [{ id: "a", model: "m_a", name: "瑞希" }],
+    beats: [{ kind: "say", index: 0, speaker: "a", text: "静かに聞いて。", ttsCaption }],
+  });
+
+  // 1. End-to-end synthesizeStory with handwritten Chinese line ttsCaption -> fallbackCaption (kana Japanese).
+  const cfg1 = makeConfig();
+  const client1 = new IrodoriClient(cfg1, { logger: quietLogger() });
+  client1.setCacheDir(path.join(dir, "cache1"));
+  const res1 = await synthesizeStory({
+    script: scriptWithCaption("压低声音、轻轻地说"), catalog, config: cfg1, client: client1,
+    logger: quietLogger(), voiceBook: new VoiceBook(cfg1),
+  });
+  assert.equal(res1.size, 1);
+  assert.equal(received.length, 1);
+  assert.equal(received[0].irodori.caption, "柔らかく話す。", "Chinese line caption replaced by Japanese fallbackCaption");
+
+  // 2. Both line ttsCaption and fallback voice.caption/defaultCaption are Chinese -> caption field omitted on wire.
+  const cfg2 = makeConfig({
+    voices: [{ name: "瑞希", refAudioPath: "/ref.wav", caption: "声音低沉" }],
+    irodori: { defaultCaption: "语速略紧地" },
+  });
+  const client2 = new IrodoriClient(cfg2, { logger: quietLogger() });
+  client2.setCacheDir(path.join(dir, "cache2"));
+  const res2 = await synthesizeStory({
+    script: scriptWithCaption("压低声音、轻轻地说"), catalog, config: cfg2, client: client2,
+    logger: quietLogger(), voiceBook: new VoiceBook(cfg2),
+  });
+  assert.equal(res2.size, 1);
+  assert.equal(received.length, 2);
+  assert.ok(received[1].irodori, "irodori object still carries ref_wav etc.");
+  assert.equal("caption" in received[1].irodori, false, "caption key omitted from HTTP JSON when all candidates filtered");
+
+  // 3. Direct requestBody call (bypassing VoiceBook) also strips Chinese caption and omits caption key.
+  const directBody = client1.requestBody("静かに聞いて。", {
+    refAudioPath: "/ref.wav", baseRefAudioPath: "/ref.wav", caption: "压低声音、轻轻地说", specialScene: false, speed: 1,
+  });
+  assert.equal("caption" in (directBody.irodori || {}), false);
+
+  // 4. Japanese 静かに and English caption without Han are preserved end-to-end.
+  for (const cap of ["静かに", "calm and warm delivery"]) {
+    const c = new IrodoriClient(cfg1, { logger: quietLogger() });
+    c.setCacheDir(path.join(dir, `cache-${Buffer.from(cap).toString("hex").slice(0, 8)}`));
+    await c.synthesize("静かに聞いて。", new VoiceBook(cfg1).resolveFor("平静", ["瑞希"], { ttsCaption: cap }));
+  }
+  assert.equal(received[2].irodori.caption, "静かに");
+  assert.equal(received[3].irodori.caption, "calm and warm delivery");
 });
