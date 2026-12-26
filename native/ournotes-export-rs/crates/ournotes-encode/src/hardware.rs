@@ -1,12 +1,39 @@
 //! Hardware & software FFmpeg video encoder selection and smoke-probing.
 //! Includes Intel QSV `-low_power 1` VDENC fast path with automatic fallback to standard QSV -> software.
 
-use std::path::Path;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::{Mutex, OnceLock};
 
 use serde::Serialize;
 
 use crate::color;
+
+type LowPowerProbeKey = (PathBuf, &'static str, &'static str, bool, Option<String>);
+
+static LP_PROBE_CACHE: OnceLock<Mutex<HashMap<LowPowerProbeKey, bool>>> = OnceLock::new();
+
+fn low_power_probe_cache() -> &'static Mutex<HashMap<LowPowerProbeKey, bool>> {
+    LP_PROBE_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+// Caches boolean probe results per key without holding the mutex across the probe (which spawns ffmpeg).
+fn cached_bool_probe<K, F>(cache: &Mutex<HashMap<K, bool>>, key: K, probe: F) -> bool
+where
+    K: Eq + std::hash::Hash,
+    F: FnOnce() -> bool,
+{
+    {
+        let map = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(&hit) = map.get(&key) {
+            return hit;
+        }
+    }
+    let value = probe();
+    let mut map = cache.lock().unwrap_or_else(|e| e.into_inner());
+    *map.entry(key).or_insert(value)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Codec {
@@ -190,25 +217,40 @@ impl Backend {
     }
 
     pub fn works_with_low_power(self, ffmpeg: &Path, codec: Codec, low_power: bool) -> bool {
-        let mut filters = vec!["format=yuv420p".to_owned(), color::tag_filter()];
-        if let Some(upload) = self.upload_filter() {
-            filters.push(upload.to_owned());
-        }
-        let mut cmd = Command::new(ffmpeg);
-        cmd.args(["-hide_banner", "-nostdin", "-v", "error"])
-            .args(self.global_args())
-            .args(["-f", "lavfi", "-i", "color=black:s=256x256:r=30"])
-            .args(["-frames:v", "3", "-vf", &filters.join(",")])
-            .args(self.args(codec, 20, None, low_power));
-        if let Some(pf) = self.pix_fmt() {
-            cmd.args(["-pix_fmt", pf]);
-        }
-        cmd.args(color::tag_args())
-            .args(["-f", "null", "-"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        cmd.status().is_ok_and(|s| s.success())
+        let global_args = self.global_args();
+        let device = if self == Self::Vaapi {
+            global_args.get(1).cloned()
+        } else {
+            None
+        };
+        let key: LowPowerProbeKey = (
+            ffmpeg.to_path_buf(),
+            self.name(),
+            codec.name(),
+            low_power,
+            device,
+        );
+        cached_bool_probe(low_power_probe_cache(), key, || {
+            let mut filters = vec!["format=yuv420p".to_owned(), color::tag_filter()];
+            if let Some(upload) = self.upload_filter() {
+                filters.push(upload.to_owned());
+            }
+            let mut cmd = Command::new(ffmpeg);
+            cmd.args(["-hide_banner", "-nostdin", "-v", "error"])
+                .args(&global_args)
+                .args(["-f", "lavfi", "-i", "color=black:s=256x256:r=30"])
+                .args(["-frames:v", "3", "-vf", &filters.join(",")])
+                .args(self.args(codec, 20, None, low_power));
+            if let Some(pf) = self.pix_fmt() {
+                cmd.args(["-pix_fmt", pf]);
+            }
+            cmd.args(color::tag_args())
+                .args(["-f", "null", "-"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            cmd.status().is_ok_and(|s| s.success())
+        })
     }
 
     pub fn works(self, ffmpeg: &Path, codec: Codec) -> bool {
@@ -631,5 +673,50 @@ mod tests {
             EncoderSpec::Hardware { backend: Backend::Vaapi, low_power: false, .. } => {}
             other => panic!("expected vaapi non-lp fallback, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn low_power_probe_cache_invokes_probe_once_per_key_including_false() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let cache: Mutex<HashMap<String, bool>> = Mutex::new(HashMap::new());
+        let calls = AtomicUsize::new(0);
+        for _ in 0..50 {
+            let hit = cached_bool_probe(&cache, "ffmpegA|qsv|h264|true".to_owned(), || {
+                calls.fetch_add(1, Ordering::SeqCst);
+                true
+            });
+            assert!(hit);
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "50 same-key queries run probe once");
+
+        // Different key (e.g. low_power=false or different device) probes again, and false is also cached.
+        for _ in 0..50 {
+            let miss = cached_bool_probe(&cache, "ffmpegA|qsv|h264|false".to_owned(), || {
+                calls.fetch_add(1, Ordering::SeqCst);
+                false
+            });
+            assert!(!miss, "cached false result must be returned, not re-probed");
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+        // Other ffmpeg path / device / backend keys are distinct.
+        let _ = cached_bool_probe(&cache, "ffmpegB|vaapi|h264|true|/dev/dri/renderD128".to_owned(), || {
+            calls.fetch_add(1, Ordering::SeqCst);
+            true
+        });
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+
+        // Poisoned mutex is still usable via into_inner().
+        let poisoned: std::sync::Arc<Mutex<HashMap<String, bool>>> = std::sync::Arc::new(Mutex::new(HashMap::new()));
+        let p2 = std::sync::Arc::clone(&poisoned);
+        let _ = std::thread::spawn(move || {
+            let _guard = p2.lock().unwrap();
+            panic!("poison cache mutex for test");
+        })
+        .join();
+        assert!(poisoned.is_poisoned());
+        let v = cached_bool_probe(&poisoned, "after-poison".to_owned(), || true);
+        assert!(v);
     }
 }
