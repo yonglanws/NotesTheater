@@ -293,7 +293,6 @@ mod tests {
             out
         };
 
-        let mut contradictory_ranges = 0usize;
         for case in v["cases"].as_array().unwrap() {
             let name = case["name"].as_str().unwrap();
             let spans: Vec<DuckSpan> = case["spans"]
@@ -351,35 +350,7 @@ mod tests {
                 let rmax = r["max"].as_f64().unwrap();
                 assert!(from < to && to <= total_samples, "case {name}: bad range [{from}, {to})");
 
-                // A range bound that contradicts a samplePoint inside the very same JSON is unsatisfiable as
-                // stated. Known upstream generator defect in v1 duck-envelope.json: normal-voice
-                // rangeAssertions[2] {from:30000, to:48000, min:1, max:1} uses 0.25s release length while its own
-                // samplePoints place release end at end(18000)+24000 = 42000. For such a contradicted entry only,
-                // assert the stricter per-sample independent spec formula over [from, to) instead of skipping it.
-                let self_contradictory = case["samplePoints"].as_array().unwrap().iter().any(|p| {
-                    let idx = usize::try_from(p["index"].as_u64().unwrap()).unwrap();
-                    let expected = p["expected"].as_f64().unwrap();
-                    idx >= from && idx < to && (expected < rmin - tol || expected > rmax + tol)
-                });
-                if self_contradictory {
-                    contradictory_ranges += 1;
-                    eprintln!(
-                        "golden duck NOTE: self-contradictory rangeAssertion in case {name} [{from}, {to}) \
-                         [{rmin}, {rmax}] contradicted by samplePoints; verifying exact spec curve per sample"
-                    );
-                    for (offset, gain) in g[from..to].iter().enumerate() {
-                        let idx = from + offset;
-                        let expected = ref_gain_at(&case["spans"], idx);
-                        let err = (f64::from(*gain) - expected).abs();
-                        assert!(
-                            err <= tol,
-                            "case {name} contradicted-range sample {idx}: actual {} vs spec {expected} (err {err} > tol {tol})",
-                            gain
-                        );
-                    }
-                    continue;
-                }
-
+                // Every rangeAssertion interval is asserted unconditionally on [from, to).
                 for (offset, gain) in g[from..to].iter().enumerate() {
                     let val = f64::from(*gain);
                     assert!(
@@ -399,10 +370,6 @@ mod tests {
             }
             eprintln!("golden duck case {name}: max_sample_err={case_max_err:.6e}");
         }
-        assert!(
-            contradictory_ranges <= 1,
-            "unexpected new self-contradictory rangeAssertions in duck-envelope.json: {contradictory_ranges}"
-        );
     }
 
     #[test]
