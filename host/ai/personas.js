@@ -225,6 +225,27 @@ export const loadPersonaDirs = (dirs, { logger = console, recursive = true, maxD
       }
     }
   }
+
+  // Read-only post-merge diagnostic: warn once per alias declared on 2+ different persona `name` entries.
+  // Never changes merge precedence or the returned personas; generic/punctuation-only and 1-char aliases skipped.
+  const namesByAlias = new Map();
+  for (const p of out) {
+    const seenForPersona = new Set();
+    for (const raw of Array.isArray(p.aliases) ? p.aliases : []) {
+      const alias = typeof raw === "string" ? raw.trim() : "";
+      if (alias.length < 2 || !/[\p{L}\p{N}]/u.test(alias) || seenForPersona.has(alias)) continue;
+      seenForPersona.add(alias);
+      let nameSet = namesByAlias.get(alias);
+      if (!nameSet) { nameSet = new Set(); namesByAlias.set(alias, nameSet); }
+      nameSet.add(p.name);
+    }
+  }
+  for (const [alias, nameSet] of namesByAlias) {
+    if (nameSet.size < 2) continue;
+    const names = [...nameSet];
+    logger?.warn?.(`personaDirs: shared alias ${JSON.stringify(alias)} found on ${nameSet.size} different personas ` +
+      `(${names.join(", ")}); check duplicate 亦作/真名/笔名 declarations`);
+  }
   return out;
 };
 

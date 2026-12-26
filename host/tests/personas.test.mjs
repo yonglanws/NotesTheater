@@ -470,3 +470,48 @@ test("loadPersonaDirs blocks symlink/junction bypass to PJSK, deduplicates CJK v
   assert.ok(tomori?.prompt.includes("繁体高松燈覆盖测试"));
   assert.equal(tomori?.group, "鸡狗");
 });
+
+test("P2-3 loadPersonaDirs warns once per cross-name duplicate alias without changing merged output", (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ournotes-persona-alias-dup-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const cardA = "# 甲\n\n- 姓名：甲（亦作“共名”）\n- 身份：测试角色甲。\n";
+  const cardB = "# 乙\n\n- 姓名：乙（亦作“共名”）\n- 身份：测试角色乙。\n";
+  fs.writeFileSync(path.join(dir, "jia.md"), cardA, "utf8");
+  fs.writeFileSync(path.join(dir, "yi.md"), cardB, "utf8");
+
+  const warns = [];
+  const spyLogger = { warn: (m) => warns.push(String(m)), info() {}, debug() {} };
+  const loaded = loadPersonaDirs([dir], { logger: spyLogger });
+
+  // Behavior unchanged: exact same personas and aliases as loading with a silent logger.
+  const silentLoaded = loadPersonaDirs([dir], { logger: quietLogger() });
+  assert.deepEqual(loaded, silentLoaded, "alias diagnostic is read-only and never alters merged personas");
+  assert.equal(loaded.length, 2);
+
+  const sharedAliasWarns = warns.filter((w) => w.includes('shared alias "共名"'));
+  assert.equal(sharedAliasWarns.length, 1, 'alias "共名" produces exactly one warning (not repeated per file/entry)');
+  assert.ok(sharedAliasWarns[0].includes("甲") && sharedAliasWarns[0].includes("乙"),
+    "warning names both conflicting persona names");
+
+  // Clean directory (distinct aliases per card) produces zero warnings; short (<2 char) and punctuation-only skipped.
+  const cleanDir = path.join(dir, "clean-sub");
+  fs.mkdirSync(cleanDir, { recursive: true });
+  fs.writeFileSync(path.join(cleanDir, "a1.md"), "# 角色A\n\n- 姓名：角色A（亦作“独名一”）\n", "utf8");
+  fs.writeFileSync(path.join(cleanDir, "b2.md"), "# 角色B\n\n- 姓名：角色B（亦作“独名二”）\n", "utf8");
+  const cleanWarns = [];
+  const cleanLoaded = loadPersonaDirs([cleanDir], { logger: { warn: (m) => cleanWarns.push(String(m)) } });
+  assert.equal(cleanLoaded.length, 2);
+  assert.deepEqual(cleanWarns, [], "no duplicate aliases -> zero warnings");
+
+  // Two dirs overriding the SAME persona `name` merge into one entry -> no cross-name conflict warning for shared aliases.
+  const dirA = path.join(dir, "merge-a"), dirB = path.join(dir, "merge-b");
+  fs.mkdirSync(dirA, { recursive: true });
+  fs.mkdirSync(dirB, { recursive: true });
+  fs.writeFileSync(path.join(dirA, "card.md"), "# 甲\n\n- 姓名：甲（亦作“共名”）\n- 身份：v1\n", "utf8");
+  fs.writeFileSync(path.join(dirB, "card.md"), "# 甲\n\n- 姓名：甲（亦作“共名”）\n- 身份：v2\n", "utf8");
+  const mergeWarns = [];
+  const mergedOnlyOne = loadPersonaDirs([dirA, dirB], { logger: { warn: (m) => mergeWarns.push(String(m)) } });
+  assert.equal(mergedOnlyOne.length, 1, "same-name cards merged into a single persona entry");
+  assert.deepEqual(mergeWarns.filter((w) => w.includes('shared alias "共名"')), [],
+    "same persona name across override dirs does not count as cross-name duplicate");
+});
