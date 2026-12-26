@@ -8,6 +8,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { validateFfmpeg } from "../render/ffmpeg.js";
+import { parseEnvBool } from "../util/envBool.js";
 
 const execFileAsync = promisify(execFile);
 const localRequire = createRequire(import.meta.url);
@@ -82,10 +83,8 @@ export const normalizeVideoCodec = (value) => {
   return raw === "hevc" || raw === "h265" || raw === "h.265" || raw === "x265" ? "hevc" : "h264";
 };
 
-const isEnvDisabled = (raw) => {
-  if (raw === undefined) return false;
-  return ["0", "false", "no", "off"].includes(String(raw).trim().toLowerCase());
-};
+// Inverse of shared parseEnvBool: 0/false/no/off (trimmed, case-insensitive) disable; everything else (incl. 1/true/yes/on) enables.
+const isEnvDisabled = (raw) => !parseEnvBool(raw);
 
 const isRustEnabledByEnv = () => !isEnvDisabled(process.env.OURNOTES_USE_RUST_EXPORTER);
 const isRustNapiEnabledByEnv = () => isRustEnabledByEnv() && !isEnvDisabled(process.env.OURNOTES_USE_RUST_NAPI);

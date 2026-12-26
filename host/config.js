@@ -16,6 +16,7 @@ import {
   resolveBuiltinPersonaDir,
 } from "./ai/personas.js";
 import { assertServiceHttpUrl } from "./net/urlGuard.js";
+import { parseEnvBool } from "./util/envBool.js";
 import {
   enrichVoiceAliases, mergeVoiceLists, normalizeVoiceTable, validateVoices, voiceSummary,
 } from "./tts/voices.js";
@@ -27,8 +28,6 @@ export const DEFAULT_BGM_VOLUME = 0.7;
 
 const LINUX_INTEL_CHROME_ARGS = ["--use-gl=angle", "--use-angle=vulkan", "--enable-features=Vulkan"];
 const LINUX_NVIDIA_CHROME_ARGS = ["--use-angle=vulkan"];
-
-const parseEnvBool = (raw) => !["0", "false", "no", "off"].includes(String(raw ?? "").trim().toLowerCase());
 
 const parsePersonaDirsEnv = (raw) => {
   if (raw === undefined) return { explicit: false, dirs: [] };
@@ -630,7 +629,8 @@ export const loadConfig = ({ file = undefined, logger = console, platform = proc
   }
   const useRustEnv = env("OURNOTES_USE_RUST_EXPORTER");
   if (useRustEnv !== undefined) {
-    cfg.video.useRustExporter = useRustEnv !== "0" && useRustEnv.toLowerCase() !== "false";
+    // Shared parseEnvBool: 0/false/no/off (trimmed, case-insensitive) disable; 1/true/yes/on enable. Matches rustExporter.js.
+    cfg.video.useRustExporter = parseEnvBool(useRustEnv);
   } else {
     cfg.video.useRustExporter = cfg.video.useRustExporter !== false;
   }

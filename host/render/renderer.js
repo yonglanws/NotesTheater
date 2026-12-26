@@ -16,6 +16,10 @@ import {
   RustFramesPipeSession,
 } from "../export/rustExporter.js";
 import { fileExistsNonEmptyAsync, writeAtomicAsync } from "../story/fsAsync.js";
+import { parseEnvFlag } from "../util/envBool.js";
+
+// Explicit bool: 1/true/yes/on keep frames; 0/false/no/off/"" (and unset) clean them up. Default when unset is false.
+export const keepFramesEnabled = (envObj = process.env) => parseEnvFlag(envObj.OURNOTES_KEEP_FRAMES, false);
 
 const gunzip = promisify(zlib.gunzip);
 const brotliDecompress = promisify(zlib.brotliDecompress);
@@ -654,7 +658,7 @@ export class Renderer {
       job = pageServer.createJob(jobConfig, {
         files,
         site: siteDir,
-        keepFrames: !!process.env.OURNOTES_KEEP_FRAMES,
+        keepFrames: keepFramesEnabled(),
         onFrame: (n, buf) => pipeSession.onFrame(n, buf),
         onRawFrame: (buf, count) => pipeSession.onRawFrame(buf, count),
         onRepeatFrame: (count) => pipeSession.onRepeatFrame(count),
@@ -846,7 +850,7 @@ export class Renderer {
         try { pageServer.removeJob(job); } catch { /* gone */ }
       }
       this._releasePageServer(serverEntry);
-      if (job && !process.env.OURNOTES_KEEP_FRAMES) {
+      if (job && !keepFramesEnabled()) {
         try { await fs.promises.rm(job.dir, { recursive: true, force: true }); } catch { /* locked */ }
       }
     }
