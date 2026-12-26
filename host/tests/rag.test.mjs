@@ -77,11 +77,15 @@ test("sq8_sym binary codec round-trips ONV1 vectors and Sq8VectorStore isolates 
   assert.equal(storeB.size, 2);
   assert.ok(Math.abs(storeB.dot("h2", v0) - 0.6) < 0.02);
 
-  // Foreign-domain cache metadata is rejected.
+  // Self-contained save writes only .bin (no legacy .json sidecar).
   const indexFile = path.join(storeA.dir, "embed-cache.index.json");
-  const tampered = JSON.parse(fs.readFileSync(indexFile, "utf8"));
-  tampered.domain = "pjsk";
-  fs.writeFileSync(indexFile, JSON.stringify(tampered));
+  assert.equal(fs.existsSync(indexFile), false);
+
+  // Foreign-domain cache metadata (embedded in the .bin tail) is rejected even inside the same cache directory.
+  const foreign = new Sq8VectorStore({ cacheDir, model: "qwen3-embedding-8b", dims: 4, domain: "pjsk", logger: quietLogger() });
+  Object.defineProperty(foreign, "dir", { value: storeA.dir });
+  foreign.putBatch([{ chunkHash: "x1", vector: v0 }]);
+  assert.equal(foreign.save(), true);
   const storeC = new Sq8VectorStore({ cacheDir, model: "qwen3-embedding-8b", dims: 4, logger: quietLogger() });
   assert.equal(storeC.load(), false, "non-ournotes cache domain must be rejected");
 });

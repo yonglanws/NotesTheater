@@ -9,14 +9,22 @@
 //     12..16 uint32 dims  (D)
 //   Scales (N * 4 bytes LE): float32 scale per row (`max_abs / 127.0`)
 //   Matrix (N * D bytes):    int8 row-major quantized values in [-127, 127]
+// `embed-cache.sq8.bin` additionally appends a self-contained tail right after the matrix (base `ONV1` layout
+// and `decodeSq8Binary` stay unchanged and ignore trailing bytes):
+//   Tail header (8 bytes): 0..4 ASCII "ONXT", 4..8 uint32 LE UTF-8 JSON byte length `L`
+//   Tail JSON (`L` bytes):  { version: 2, model, dims, domain, hashes: string[], checksum: sha256hex }
 import fs from "node:fs";
 import path from "node:path";
+import { createHash, randomBytes } from "node:crypto";
 
 export const RAG_DOMAIN = "ournotes";
 export const SQ8_MAGIC = "ONV1";
 export const SQ8_VERSION = 1;
 export const SQ8_QUANT_TYPE = 2;
+export const SQ8_CACHE_TAIL_MAGIC = "ONXT";
+export const SQ8_CACHE_TAIL_VERSION = 2;
 const HEADER_BYTES = 16;
+const TAIL_HEADER_BYTES = 8;
 
 export const modelSlugOf = (model) =>
   String(model || "qwen3-embedding-8b").trim().toLowerCase().replace(/[^a-z0-9._-]+/g, "_").replace(/^_+|_+$/g, "") || "qwen3-embedding-8b";
@@ -141,11 +149,80 @@ export const decodeSq8Binary = (buf) => {
   return { version, quantType, count, dims, scales, data };
 };
 
+const tailChecksumOf = ({ model, dims, domain, hashes }) =>
+  createHash("sha256").update(`${model}\0${dims}\0${domain}\0${hashes.join("\n")}`, "utf8").digest("hex");
+
+const encodeSq8CacheTail = ({ model, dims, domain, hashes }) => {
+  const payload = { version: SQ8_CACHE_TAIL_VERSION, model, dims, domain, hashes: [...hashes] };
+  payload.checksum = tailChecksumOf(payload);
+  const json = Buffer.from(JSON.stringify(payload), "utf8");
+  const head = Buffer.alloc(TAIL_HEADER_BYTES);
+  head.write(SQ8_CACHE_TAIL_MAGIC, 0, 4, "ascii");
+  head.writeUInt32LE(json.length, 4);
+  return Buffer.concat([head, json]);
+};
+
+// Returns null when no tail bytes follow the base SQ8 matrix (legacy dual-file cache), or the validated tail object.
+// Any present-but-malformed tail throws (never silently falls back to a mismatched `.json` sidecar).
+export const decodeSq8CacheTail = (buf, baseEnd) => {
+  if (buf.length === baseEnd) return null;
+  if (buf.length < baseEnd + TAIL_HEADER_BYTES) throw new Error("truncated sq8 cache tail header");
+  const magic = buf.toString("ascii", baseEnd, baseEnd + 4);
+  if (magic !== SQ8_CACHE_TAIL_MAGIC) throw new Error(`invalid sq8 cache tail magic: ${magic}`);
+  const jsonLen = buf.readUInt32LE(baseEnd + 4);
+  if (jsonLen <= 0 || baseEnd + TAIL_HEADER_BYTES + jsonLen !== buf.length) {
+    throw new Error("sq8 cache tail length mismatch");
+  }
+  let payload;
+  try {
+    payload = JSON.parse(buf.toString("utf8", baseEnd + TAIL_HEADER_BYTES, baseEnd + TAIL_HEADER_BYTES + jsonLen));
+  } catch (e) {
+    throw new Error(`invalid sq8 cache tail JSON: ${e.message}`, { cause: e });
+  }
+  if (!payload || typeof payload !== "object" || payload.version !== SQ8_CACHE_TAIL_VERSION) {
+    throw new Error("unsupported sq8 cache tail version");
+  }
+  if (typeof payload.model !== "string" || !payload.model || typeof payload.domain !== "string" || !payload.domain) {
+    throw new Error("invalid sq8 cache tail model/domain");
+  }
+  if (!Number.isInteger(payload.dims) || payload.dims <= 0 || !Array.isArray(payload.hashes)) {
+    throw new Error("invalid sq8 cache tail dims/hashes");
+  }
+  if (typeof payload.checksum !== "string" || payload.checksum !== tailChecksumOf(payload)) {
+    throw new Error("sq8 cache tail checksum mismatch");
+  }
+  return payload;
+};
+
+let atomicTmpSeq = 0;
+const syncSleepBuf = new Int32Array(new SharedArrayBuffer(4));
+
 const atomicWriteFile = (filePath, content) => {
   fs.mkdirSync(path.dirname(filePath), { recursive: true });
-  const tmp = `${filePath}.${process.pid}.${Date.now()}.tmp`;
-  fs.writeFileSync(tmp, content);
-  fs.renameSync(tmp, filePath);
+  // Unique per process, millisecond, monotonic sequence and random suffix so concurrent saves never collide on tmp.
+  atomicTmpSeq = (atomicTmpSeq + 1) >>> 0;
+  const tmp = `${filePath}.${process.pid}.${Date.now()}.${atomicTmpSeq.toString(36)}.${randomBytes(4).toString("hex")}.tmp`;
+  try {
+    fs.writeFileSync(tmp, content);
+    // Windows transiently reports EPERM/EBUSY/EACCES when another process holds/renames the destination file.
+    const delays = [30, 60, 120, 240];
+    for (let attempt = 0; ; attempt++) {
+      try {
+        fs.renameSync(tmp, filePath);
+        break;
+      } catch (err) {
+        const code = err?.code;
+        if (attempt < delays.length && (code === "EPERM" || code === "EBUSY" || code === "EACCES")) {
+          Atomics.wait(syncSleepBuf, 0, 0, delays[attempt]);
+          continue;
+        }
+        throw err;
+      }
+    }
+  } catch (err) {
+    try { fs.rmSync(tmp, { force: true }); } catch { /* ignore tmp cleanup failure */ }
+    throw err;
+  }
 };
 
 // Incremental `chunkHash`-keyed SQ8 disk cache isolated by `<domain>-<modelSlug>-<dims>d/`.
@@ -313,14 +390,29 @@ export class Sq8VectorStore {
     if (!this.dir) return false;
     const indexFile = path.join(this.dir, "embed-cache.index.json");
     const binFile = path.join(this.dir, "embed-cache.sq8.bin");
-    if (!fs.existsSync(indexFile) || !fs.existsSync(binFile)) return false;
+    if (!fs.existsSync(binFile)) return false;
     try {
-      const meta = JSON.parse(fs.readFileSync(indexFile, "utf8"));
-      if (meta.domain && meta.domain !== this.domain) return false;
-      if (meta.model !== this.model || !Array.isArray(meta.hashes)) return false;
-      const decoded = decodeSq8Binary(fs.readFileSync(binFile));
-      if (decoded.count !== meta.hashes.length) return false;
+      const binBuf = fs.readFileSync(binFile);
+      const decoded = decodeSq8Binary(binBuf);
       if (this.dims > 0 && decoded.dims !== this.dims) return false;
+      const baseEnd = HEADER_BYTES + decoded.count * 4 + decoded.count * decoded.dims;
+      const tail = decodeSq8CacheTail(binBuf, baseEnd);
+
+      let hashes;
+      if (tail) {
+        // Self-contained single-file generation: model/dims/domain/hashes come ONLY from the tail, never `.json`.
+        if (tail.domain !== this.domain || tail.model !== this.model) return false;
+        if (tail.dims !== decoded.dims || tail.hashes.length !== decoded.count) return false;
+        hashes = tail.hashes;
+      } else {
+        // Legacy dual-file cache: still requires matching `embed-cache.index.json` for hash -> row mapping.
+        if (!fs.existsSync(indexFile)) return false;
+        const meta = JSON.parse(fs.readFileSync(indexFile, "utf8"));
+        if (meta.domain && meta.domain !== this.domain) return false;
+        if (meta.model !== this.model || !Array.isArray(meta.hashes)) return false;
+        if (decoded.count !== meta.hashes.length) return false;
+        hashes = meta.hashes;
+      }
       this.dims = decoded.dims;
       this._hashes = [];
       this._hashToRow = new Map();
@@ -329,7 +421,7 @@ export class Sq8VectorStore {
       let hasDupOrEmpty = false;
       const seen = new Set();
       for (let i = 0; i < decoded.count; i++) {
-        const hash = String(meta.hashes[i] || "");
+        const hash = String(hashes[i] || "");
         if (!hash || seen.has(hash)) {
           hasDupOrEmpty = true;
           break;
@@ -340,7 +432,7 @@ export class Sq8VectorStore {
       if (!hasDupOrEmpty) {
         // Fast path: keep the decoded slab contiguous with zero per-row slices.
         for (let i = 0; i < decoded.count; i++) {
-          const hash = String(meta.hashes[i]);
+          const hash = String(hashes[i]);
           this._hashToRow.set(hash, i);
           this._hashes.push(hash);
         }
@@ -353,7 +445,7 @@ export class Sq8VectorStore {
         const nextData = new Int8Array(decoded.count * decoded.dims);
         let outIdx = 0;
         for (let i = 0; i < decoded.count; i++) {
-          const hash = String(meta.hashes[i] || "");
+          const hash = String(hashes[i] || "");
           if (!hash || this._hashToRow.has(hash)) continue;
           this._hashToRow.set(hash, outIdx);
           this._hashes.push(hash);
@@ -400,18 +492,16 @@ export class Sq8VectorStore {
       count,
       dims: this.dims,
     });
-    const meta = {
-      schemaVersion: 1,
-      domain: this.domain,
+    const tail = encodeSq8CacheTail({
       model: this.model,
       dims: this.dims,
-      quant: "sq8_sym",
-      chunkCount: count,
-      updatedAt: new Date().toISOString(),
+      domain: this.domain,
       hashes: this._hashes,
-    };
-    atomicWriteFile(path.join(this.dir, "embed-cache.sq8.bin"), bin);
-    atomicWriteFile(path.join(this.dir, "embed-cache.index.json"), JSON.stringify(meta));
+    });
+    const indexPath = path.join(this.dir, "embed-cache.index.json");
+    atomicWriteFile(path.join(this.dir, "embed-cache.sq8.bin"), Buffer.concat([bin, tail]));
+    // Remove legacy sidecar only after the single-file .bin rename succeeded.
+    fs.rmSync(indexPath, { force: true });
     this._baseData = flat;
     this._baseCount = count;
     this._scales = scales.slice();
