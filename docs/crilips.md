@@ -20,6 +20,13 @@ One analyzer is created per voice and shared by every speaker that follows it. W
 no CRI Lips data (`story.json` `crilips` is null or absent), the character gets the voice's PCM
 without an analysis instead: the mouth stays closed and `lipSyncMissing` is `"CRI Lips analysis"`.
 
+> **Not the mixer's "CRI ducking"**: this page's CRI Lips is a neural **mouth-shape analyzer** on voice
+> PCM. It has nothing to do with the CRI **BGM ducking** in the export audio mixer
+> ([host.md · 音频重建与混音](host.md#渲染管线), which compresses the BGM bus to `0.65` during Voice and
+> `0.80` during SE and applies an SE bus gain of `0.80` plus a `-1 dBFS` soft limiter). Mouth analysis
+> (`pcmSource` / `SiteRecordingAudio` decoded voice samples) reads **pre-mix** voice audio, so mixer BGM
+> ducking, SE gain and the soft limiter never change `openY` values.
+
 ## What it is
 
 `src/live2d/crilips/` reproduces CriWare's `CriLipsAtomAnalyzer` / `CriLipsMouth` / `CriLipsCore`
@@ -60,8 +67,9 @@ device build's fused multiply-adds, which it emulates exactly), not the JS engin
 ## Interface
 
 ```js
-// src/live2d/crilips/index.js: used by the story player (not a separate package entry point)
-import { CriLipsData, CriLipsAnalyzer } from "../src/live2d/crilips/index.js";
+// Used by the story player via src/live2d/crilips/index.js (not a separate package entry point).
+// From the repository root (for example, a local script placed in the repo root):
+import { CriLipsData, CriLipsAnalyzer } from "./src/live2d/crilips/index.js";
 
 const data = new CriLipsData(descriptor, blob);          // crilips.json + crilips.bin (see below)
 const analyzer = new CriLipsAnalyzer(data, pcmSource);   // pcmSource = the voice's PCM (audio.js)
@@ -112,7 +120,7 @@ unknown library version is a hard error. A story built with audio carries the da
 voices reaches the analysis: a lip-synced voice row while a model of the episode has no MotionSync
 controller, or a Talk row whose voice also drives other speakers (`nnnotes` `story.needs_cri_lips`).
 In a site the two files are common files of the story; the site stores its files by content, so the
-weights are stored once for every story. See `docs/story-data-format.md` for `story.json`.
+weights are stored once for every story. See [story data format](story-data-format.md) for `story.json`.
 
 ## Fidelity
 

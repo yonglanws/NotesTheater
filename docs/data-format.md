@@ -70,17 +70,19 @@ document (for example `model.json`) names these ids; the asset store resolves an
 
 ## Live2D models
 
-A story product's `parts.models` maps a model id to a model product manifest. `models.json` lists the site's models:
+A story product's `parts.models` maps a model **key** (`Character/Live2D/<group>/<name>/model/<name>`) to a model product manifest path — the key, not the `adv_live2d_*` `id`. `models.json` (format `2`) lists the site's models and shows the distinction between `id` and `key`:
 
 ```json
 {
-  "format": 3,
+  "format": 2,
   "models": [
     { "id": "adv_live2d_tomori_001_live_01", "key": "Character/Live2D/001_adv/adv_live2d_tomori_001_live_01/model/adv_live2d_tomori_001_live_01",
       "group": "001_adv", "manifest": "models/adv_live2d_tomori_001_live_01.json" }
   ]
 }
 ```
+
+`models.json` `format` is `2` (the authoring site loader rejects `models.json` files whose `format` is not `2`); it is `model.json` below that has `format` `3`.
 
 ### Model manifest
 
@@ -140,4 +142,4 @@ node scripts/story-author.mjs check story.json --site path/to/site
 npm run host:site-story -- --site path/to/site --base stories/10610.json --script story.json --adv 90001
 ```
 
-`docs/story-director.md` describes the director fields these checks cover.
+[Story director](story-director.md) describes the director fields these checks cover.

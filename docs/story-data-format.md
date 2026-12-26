@@ -85,9 +85,11 @@ A manifest has the shared product fields:
 ```
 
 The asset names above are placeholders. `subject` is the decimal episode id; authored stories can use `0`.
-`language` is optional. The public player chooses Japanese when offered, then the first available language, if
-neither its options nor the manifest specifies a language. `loadStoryStore` needs an explicit `lang` when the
-manifest has no default.
+`language` is optional. The published upstream bdon site player (an external reference player, not a browser player
+in this repository — standalone browser playback has been removed here) chooses Japanese when offered, then the first
+available language, if neither its options nor the manifest specifies a language. This repository's `loadStoryStore`
+uses `options.lang || manifest.language` and throws `a story language is required (lang)` when neither is set, so pass
+`lang` explicitly whenever the manifest has no top-level `language`.
 
 ### Language groups
 
@@ -97,23 +99,42 @@ retain paths for other languages; those languages need their products before the
 
 ## Loading a story
 
-```js
-import { loadStoryStore, StorySession } from "ournotes-player/story";
+The `nnnotes.product/1` loader lives in this repository's `src/story/`. Relative to a script at the repository root:
 
-const assets = await loadStoryStore("https://example.test/stories/7.json", { lang: "ja" });
-const session = await StorySession.create(gl, assets, { autoplay: true });
+```js
+import { fetchStoryManifest, loadStoryStore } from "./src/story/assets.js";
+import { StorySession } from "./src/story/session.js";
+
+const url = "https://example.test/stories/7.json";
+const manifest = await fetchStoryManifest(url);
+const store = await loadStoryStore(manifest.url, { manifest, lang: "ja" });
+// `gl` is a WebGL2 context (or null for logic-only playback without drawing):
+const session = await StorySession.create(gl, store, { autoplay: true });
 ```
 
-`fetchStoryManifest` fetches the product index and episode and checks the command set before media is downloaded.
-Its result can be passed to `loadStoryStore` as the `manifest` option. Downloads shared by products are reused;
-compatible object roles merge, and conflicting roles or product identities are errors.
+Do not confuse these modules with the npm dependency alias `ournotes-player-site` (the upstream `ournotes-player@0.1.8`
+package): the site-format engine used for `ournotes.story-manifest/1` / `/2` renders runs from `/site-engine/` in the
+render page (`host/render/page.js` dynamically imports `/site-engine/src/story/assets.js` and `session.js` when
+`siteEngine: true`, and `/site-engine/` is served from the installed `ournotes-player-site` package). That path is what
+`host/tools/render-story.mjs` and the HTTP pipeline use for site-format/cloud episodes. By contrast,
+`host/tools/site-story.mjs` compiles and bundles director scripts with the local `scripts/lib/story-author/` compiler and
+site-bundling helpers rather than loading episodes through `ournotes-player-site/story`. The loader on this page reads
+the `nnnotes.product/1` products described here (`siteEngine: false`).
+
+`fetchStoryManifest` fetches the story product manifest plus its `story.json` and `episode.json`, verifies the product
+subject and checks the command set before the remaining parts or media are downloaded. Its result can be passed to
+`loadStoryStore` as the `manifest` option. Downloads shared by products are reused; compatible object roles merge,
+and conflicting roles or product identities are errors.
 
 Within the store, a product's own files are under its manifest path without `.json`: the files of
 `storyfonts/7_ja.json` are under `storyfonts/7_ja/`. The story's own files are under `stories/<advId>/`.
 Object files are accessed by id and role. The internal `StoryData` view resolves these paths for sessions.
 
-The Node `openStory` helper accepts a product manifest path or a layout containing exactly one manifest under
-`stories/`. When several stories exist, pass the chosen manifest explicitly.
+For Node scripts reading local files on disk, the `openStory` helper in
+[`scripts/lib/headless.mjs`](../scripts/lib/headless.mjs) wraps `loadStoryStore` with Node file fetching and image
+decoding (`import { openStory, headlessGL } from "./scripts/lib/headless.mjs"` from the repo root). It accepts a product
+manifest path or a directory layout containing exactly one manifest under `stories/`; when several stories exist, pass
+the chosen manifest path explicitly (`openStory("site/stories/7.json", { lang: "ja" })`).
 
 ## Logical files
 

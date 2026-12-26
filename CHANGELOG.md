@@ -4,27 +4,179 @@ All notable changes to this package. Versions follow [Semantic Versioning](https
 
 ## Unreleased
 
-### AstrBot plugin 0.3.0
+### Rename and packaging
 
-- The plugin is now a pure adapter like the MySekaiStoryteller plugin: `POST /api/v1/script/generate` returns the
-  script, then `POST /api/v1/render` with `wait: false` queues the render while the plugin polls phase progress.
-  Scripts and export statistics are persisted, and the final MP4 is delivered through local file, URL variants,
-  file-service token and path fallbacks.
-- Add `/视频对话` with per-session history, `/统计`, and the admin-only `/ournotesadmin` group (status, queue, cancel,
-  resources, cleanup, setapi). The plugin side adds a health preflight, a concurrency gate, a pending limit, message
-  deduplication and 429 retry; cancelling a local task also cancels the host render task.
-- The HTTP client uses `httpx` instead of `aiohttp`; `timeout_seconds` is split into `script_timeout` and
-  `export_timeout`, and `tts`, `pipeline`, polling and progress options are configurable.
+- Rename the project to **NotesTheater**: root package `notes-theater`, host workspace `notes-theater-host`,
+  repository `https://github.com/yonglanws/NotesTheater`, health `service: "notes-theater-host"`, and fetch user-agent
+  `notes-theater-host/1`. Docker Compose service is now `notes-theater` and the default image is `notes-theater:latest`
+  (previously service `ournotes-player` / image `ournotes-player:latest`); overlay service keys and config tests are
+  updated together. Existing containers under the old service name are not reused automatically.
+- Compatibility identifiers intentionally stay unchanged: `OURNOTES_*` environment variables,
+  `ournotes.story-script/1` / `ournotes.story-manifest/*` format IDs, the `ournotes_tts` cue sheet, the
+  `ournotes-player-site` npm alias (`npm:ournotes-player@0.1.8`), and `native/ournotes-export-rs/` crate/binary names.
+- Remove the obsolete in-repo AstrBot plugin CI job and clean stale plugin references from current docs and release
+  metadata. `package.json` repository/bugs/homepage and `cliff.toml` links now point to `yonglanws/NotesTheater`.
 
-### Host AI
+### LLM routing and fallback
+
+- Add YAML-only LLM routing keys (`llm.fallbackModels`, `llm.modelExtraBody`, `llm.stageModels`; none has an `OURNOTES_*`
+  environment variable mapping, so pure-env Docker deployments must mount `config.yaml` to use them):
+  - Model chain is `[stage.model || llm.model, ...stage.fallbackModels, ...llm.fallbackModels]` deduplicated in order,
+    sharing one `llm.baseUrl` and API key across all models.
+  - Stage lookup checks `stage = opts.stage ?? opts.label` by exact key, then the single-pass normalized base (strip
+    leading `agent-` and trailing `-retry`/`-repair`), then `"*"`; matches are not merged, so `"*"` is only a fallback.
+  - `modelExtraBody` is keyed by each attempted model name; stage `extraBody` shallowly overrides it and applies to the
+    stage chain. Request `model`/`messages`/`temperature`/`max_tokens`/`stream` fields are set by the client and cannot be
+    overridden from `extraBody`. `reasoning_effort` precedence is call option > stage `reasoningEffort` > merged
+    `extraBody.reasoning_effort` (an empty string or `null` omits the field, suppressing global effort) > `llm.reasoningEffort`.
+  - Stage `reasoningEffort` accepts `minimal`/`low`/`medium`/`high`/`max`; global `llm.reasoningEffort` accepts
+    `minimal`/`low`/`medium`/`high`.
+- Harden stage routing (`llm.js`): own-property (`Object.hasOwn`) lookups avoid prototype keys; `storyboard` repair and
+  voice direction pass explicit `stage` values (`storyboard`, `voice-direction`); single-pass suffix stripping handles
+  `agent-*` and `*-retry`/`*-repair` labels.
+- Routing retry/fallback semantics: per-model retries (`llm.retries`, default 2, range 0–8; backoff `700ms * 2^n` capped
+  at 8 s, `maxTokens` grown by `1 + attempt * 0.5` capped at 131072) run before moving to the next model on retryable
+  failures (timeouts, connection failures, HTTP 408/409/429/5xx, non-JSON 2xx, `finish_reason=length` truncation, empty
+  answers) and immediate non-retryable model errors except 401/403 and tool-calling-unsupported responses. Caller abort
+  stops immediately. `llm.json()` retries without `opts.json` `response_format` only on non-excluded 4xx statuses (not
+  401/403/404/429, and no longer on 403/404), re-running from the start of the chain; note that `400`/`422` in JSON mode
+  also aborts the JSON-mode chain pass on the model that returned it so `json()` can rerun without `response_format`.
+- Document `hybrid` and `agent` pipeline reality: both currently run `generateStaged` with `explore: true` (Phase 1
+  read-only exploration with 3 tools — `lookup_character`, `search_official_corpus`, `search_assets` — plus the shared
+  staged passes), differing only in result metadata `pipeline`. Phase 1 turn count is clamped to `2..4` internally
+  (`llm.agentMaxSteps` config range `4..32`), and `llm.agentFallbackToStaged` only governs fallback when Phase 1 exploration
+  fails. The 14-tool `runAgenticStoryGeneration` loop is not wired to production requests.
+
+### Rendering and export pipeline
+
+- PBO capture uses a 4-slot ring (`pboCount: 4` at all render-page call sites; class accepts 2–4): render and fence the new
+  frame (single `gl.flush()` after `fenceSync`) before waiting on and reading back the oldest slot, keeping
+  `pboCount - 1` slots in flight at steady state. `_waitFence` polls with `clientWaitSync(sync, 0, 0)` + fast yield and no
+  longer spams `gl.flush()` (which submits command buffers on ANGLE-Vulkan and starves the fence).
+- Shared-context GPU conversion (`GpuYuv420Converter.tryCreateShared`): uses `copyTexSubImage2D` on the story renderer's
+  own WebGL2 context (`uFlipY=1`) instead of allocating a second WebGL2 context and cross-context `texSubImage2D(canvas)`.
+  Saves and restores FBO, viewport, program, VAO, active texture/texture binding, `PIXEL_PACK_BUFFER` binding, PACK
+  alignment/row length/skip states, and scissor/blend/depth/cull/stencil/color-mask states. When the shared context has
+  `alpha: false` (default framebuffer format RGB8), `srcTex` is allocated as `RGB8`/`RGB` to avoid `GL_INVALID_OPERATION`
+  and black frames; first-copy GL errors are surfaced as warnings. Chroma uses `GL_LINEAR` hardware 2x2 box sampling with
+  texel-center luma fetches; branchless I420 shader for `height % 4 === 0`, general I420 for `height % 4 === 2`, and NV12
+  output (`PipeFormat::Nv12`) selected by `preferredRustPipeFormat` (NV12 for QSV/VAAPI/AMF and Linux GPU auto mode, I420
+  for software/NVENC and others). Raw pipe/GPU-YUV fast paths require `width % 4 === 0` and `height % 2 === 0`.
+- Capture fallback order in `createCapturePipeline`: WebCodecs (when enabled by `video.captureMode` and hardware probe)
+  -> Rust binary WebSocket raw pipe (`rust-ws-pipe`, when `useRustExporter` and no watermark) -> HTTP raw pipe
+  (`raw-http-pipe`) -> JPEG/canvas pipe (`createPipeCapture`). `captureMode: pipe` skips WebCodecs; `captureMode: webcodecs`
+  bypasses `auto`'s software-GL/Linux prefilters and 250 ms speed cutoff but still requires `prefer-hardware` support and
+  falls back on failure. (Some legacy log strings still say `image2pipe`.)
+- `RawFramePipeSender` strict FIFO and recycling guards:
+  - New `sendChain` promise chain serializes `sendBatch` transport calls strictly in submission order so a slow
+    `waitDrain` or HTTP POST cannot be overtaken by later batches; `maxInFlight` now bounds queued pre-copy backlog depth
+    (render page passes `maxInFlight: 1`). Transport errors latch `pipelineError` and skip not-yet-started sends.
+  - Zero-copy singleton fast path (`frames.length === 1 && headerBytes === 0`) sends the pooled single-frame `Uint8Array`
+    directly to `sendBatch` without copying into a batch buffer (used on un-headered HTTP raw pipe singleton flushes).
+  - `lastFrame` is kept for byte-equality deduplication (`fastBufferEquals`); `lastFrameInPending` and `lastFrameInFlight`
+    prevent returning a buffer to the reusable pool while it is still queued or still being sent asynchronously. Static
+    repeats coalesce up to `repeatFlushThreshold` (default 60) frames, flush pending frames and in-flight sends first,
+    and send zero-payload `KIND_REPEAT_FRAME` (WS) or `/frame-repeat` (HTTP) commands.
+- Rust bridge and pipe zero-copy: `KIND_PIPE_FRAME` packets (16-byte bridge header: streamId, kind, flags with bit 1 =
+  dedup, offset/repeat u64) are handled by `PipeSession::write_chunk_owned`, wrapping the incoming `Vec<u8>` in
+  `Arc<Vec<u8>>` and enqueueing `PipeBuf::Shared` slices (`as_slice()` spans from header offset, `write_all` writes the
+  whole multi-frame chunk at once). Bounded pipe queue `QUEUED_FRAMES` raised from 3 to 8; recycled buffers use bounded
+  `sync_channel` + `try_send` (pool cap `QUEUED_FRAMES + 2`) and `Arc::try_unwrap` so in-use/shared buffers are never
+  mutated. `last_out_shared` keeps the last frame slice for no-copy `repeat_last_frame` (`Arc` cloning) and coalesced
+  repeat counts. NV12 input skips redundant `format=nv12` filter steps and shortens `format=nv12,hwupload` to `hwupload`.
+- Partial-file cleanup and atomic output: `PipeSession` writes `<name>.partial.<ext>` and renames only after a clean
+  ffmpeg exit (removing partial files on abort/write failure/encode failure). When a bridge WebSocket closes or drops
+  open streams, remaining `Pipe` targets and `File` sinks (`KIND_WRITE_FILE_AT` file targets) are both aborted so
+  unclosed partial files (e.g. WebCodecs MP4 streams) are deleted rather than orphaned.
+- Memory/heap and browser tuning:
+  - Docker runtime image sets `NODE_OPTIONS=--max-old-space-size=1536` (inherited by base and NVIDIA Compose; Intel
+    Compose passes `${NODE_OPTIONS:---max-old-space-size=1536}` so `.env` or host `NODE_OPTIONS` can override it).
+    Bare-metal `npm start` sets no Node heap cap automatically — set `NODE_OPTIONS` in the OS environment before Node
+    starts or run `node --max-old-space-size=... host/main.js`. glibc tuning `MALLOC_ARENA_MAX=2` and
+    `MALLOC_MMAP_THRESHOLD_=131072` are set in both `Dockerfile` and base `docker-compose.yml`.
+  - Orphaned warm page-server entries (no live `waiterRes`) older than 5 minutes (`WARM_TTL_MS`) are swept on new warm
+    registrations; `removeJob` and server `close()` close open MP4 handles and drop `job.files`/`job.config` immediately.
+    Host ffmpeg `createDecodePool` concurrency lowered from 4 to 2 and `decodePool.clear()` releases predecoded PCM after
+    encoding; `decodePcm` reuses a `Float32Array` view directly when alignment/slab size permit instead of always copying.
+    `AssetStore.fromManifest` clears its temporary download map after building the store.
+  - Chrome `BrowserPool` launch flags cap disk/media caches at 1 MiB and disable shader disk cache, background
+    networking, component update and default apps; `--disable-dev-shm-usage` is added automatically on Linux when
+    `/dev/shm` is small (<512 MiB for single browser launch, <256 MiB for `BrowserPool`). Base Compose sets `shm_size: 2gb`;
+    Intel overlay uses `ipc: host` to share host `/dev/shm`.
+- Encoder and engine performance: QSV uses `-preset veryfast -async_depth 4` (plus `-low_power 1` when enabled) to reduce
+  EU contention with WebGL2; VAAPI gains `low_power` probing, `-low_power 1` CQP args, `*_vaapi_lp` labels, and low-power
+  -> non-low-power VAAPI -> software fallback specs; `ffmpeg.js` Intel QSV profiles also use `veryfast` + `-async_depth 4`.
+  PostFX color grading LUT is cached by parameter/curve identity key; Live2D drawing batches consecutive same-state
+  drawables via `WEBGL_multi_draw` (with `gl.drawElements` fallback); RAG vector index stores loaded rows in a contiguous
+  `Int8Array` slab + `Float32Array` scales instead of per-row TypedArrays.
+- Default camera transitions are now smooth instead of hard cuts on zoom changes: initial `scene` hard-sets (`0 s`),
+  push-in `0.35 s`, pull-back `0.55 s`, same-distance lateral pan `0.5 s` (`0.4 s` at `close`/`very-close` distances);
+  `focusDuration` / `cameraDuration` (including explicit `0`) override automatic durations. Standalone `track` uses
+  `trackDuration` when given, positive Focus duration when `> 0`, otherwise `0.5 s` (unless initial/`scene` shot or
+  explicit zero focus duration). `Focus` also resets story field-rotation state on character and background stages.
+
+### Audio and TTS
+
+- Recording-event audio rebuild (used by HTTP render) now applies CRI category ducking and bus gains identically in Rust
+  `mix_recording_events` and the JS `audioMix.js` fallback: BGM bus gain is `bgm.enabled`/`bgm.volume` (`0.7` default, 0 when
+  disabled), SE bus gain is fixed `0.80` (`ACF_GAIN_SE`), and Voice bus gain is `1.0` on this path. Voice play spans duck
+  BGM to `0.65` (release over `0.5 s` with `SquareReverse(0.5)` curve `1 - (1-x)^1.5`) and SE play spans duck BGM to `0.80`
+  (`0.5 s` linear release); overlapping spans take the minimum gain envelope and attack is instantaneous (0 ms). Only BGM
+  is attenuated. Note: pre-mix PCM (not the post-mix WAV) drives lip sync/MotionSync.
+- Summed mix peaks now pass through a soft-knee `tanh` waveshaper limiter before WAV writing in both Rust and JS paths
+  instead of hard clipping at `±1.0`: samples with `|x| <= 0.75` (≈ -2.5 dBFS) pass unchanged; above the knee output is
+  `sign(x) * (0.75 + (0.8912509 - 0.75) * tanh((|x| - 0.75) / (0.8912509 - 0.75)))` with ceiling `0.8912509` (-1.0 dBFS);
+  non-finite samples become `0`. Ducking, SE gain and limiter have no enable/tuning config switches.
+- Filter non-Japanese AI `ttsCaption` strings: `sanitizeIrodoriCaption(..., { requireKanaForCjk: true })` drops strings
+  containing Unicode Han characters (`\p{Script=Han}`) with zero characters in `[ぁ-んァ-ヶ]` (pure Latin/English captions
+  without Han pass). Applied in script `normalize` (silently deletes `b.ttsCaption`), `normalizeVoiceDirection` (emits
+  `code: "nonJapaneseTtsCaption"` into script `warnings`), and `applyDirectorReviewPatches` (sets `""` without warning).
+  Operator `voices.yaml` `caption` and the TTS request layer do not apply this flag (see host docs for known downstream
+  caption-rewrite caveats).
+- Irodori speech text normalization (`normalizeIrodoriSpeechText`) and timbre lock/speed/specialScene rules documented in
+  `docs/tts.md`: unsafe emoji removal, curated emoji cap of 2 per line, punctuation/lone-sokuon lines mapped to kana vocal
+  cues, base-ref lock under `timbreLockMode: normal`, speed clamps `[0.92, 1.08]` normal / `[0.85, 1.18]` specialScene, and
+  `specialScene` budget cap (~15%, at most 1 for fewer than 7 speaking lines).
+
+### AI and story quality
+
+- Prevent teammate alias pollution in `extractPersonaAliases`: `EXTRA_NAME_KEYS` variant entries (e.g. `长崎爽世` -> `soyo`,
+  `三角初音` -> `uika`, `富士见夜子` -> `miyako`/`夜子老师`, `夜子老师` -> `miyako`, `墨提斯`/`薇欧拉`/`泽海奏多` variant
+  keys) are only added when the alias name is the sheet's `baseName` or an explicit `亦作` / `真名` / `笔名` value on the
+  `- 姓名：…` line (optional quotes supported), not merely because a teammate's name appears in the sheet body. Added
+  `富士见夜子` mapping to `miyako` and `夜子老师`.
+- Fade-out FX cleanup in staged acting hygiene (`syncBeatEmotionContinuity` via `repairActingHygieneInvariants` ->
+  `validateAndFixStory(fix: true)`): a non-final `fade: "out"` beat now closes any open `frame` (`frameStop: true`) and
+  `postEffect` (`postEffectStop: true`) immediately behind the fade-out curtain so the next scene fades in clean.
+- Listener nod hygiene (same staged acting-hygiene path on `say` beats' `actions` where `actorId !== speaker`):
+  - Consecutive listener nod motions (`^mtn_nod` following another `^mtn_nod` as that character's last non-empty listener
+    motion) and heavy simultaneous/staggered listener motions are replaced with a slot-aligned idle motion
+    (`mtn_idle01_L`/`_R`/`_C` by slot side -> `mtn_idle01` -> any `mtn_idle*`) or have `motion` removed if none exists —
+    no longer replaced with another `mtn_nod*`.
+  - Remaining listener nods with `_L`/`_R`/`_C` suffix are aligned to `_L` for `left`-type slots or `_R` for `right`-type
+    slots when that exact motion exists on the model.
+  - Shy-apology guard: listener `happy` expression replacement under high tension is skipped when the speaker's line is
+    sad-toned with a shy expression and prior scene tension `< 2` (so a gentle smile on a shy apology is not forced sad).
+  - These fixes run in `staged` / `hybrid` / `agent` storyboard validation after basic checks pass (not in `single` or in
+    read-only `lintOfficialScript`). Fix strings are not appended to `warnings`; the count is reported as
+    `normalization.actingFixes` (first pass).
+- Cloud/site transition rule resolution and fallback (`cloudSite.js` / `site-story.mjs`): bare 4-digit rule IDs such as
+  `"0005"`, `"adv_transition_0005"`, or full paths ending in them normalize to `adv_transition_0005`; `"dissolve"`/`"fade"`
+  are treated as built-in transitions and not requested as rule donors. `fadeRule`, `transition`, `in`, `out` are
+  normalized; donor lookup also matches path tails and `adv_frame_` / `adv_effect_posteffect_` / `adv_transition_`
+  prefixes case-insensitively. `site-story` registers 4-digit numeric transition aliases and, when a requested transition
+  cannot be resolved or bundled, rewrites affected `FadeIn`/`FadeOut` `TargetAssetName` to `""` (UI default transition)
+  instead of aborting render with `UIError: transition ... not in the data`.
+
+### Host AI (previous unreleased entries)
 
 - `POST /api/v1/generate`, `/render` and `/script/generate` accept `mode` (`story` / `chat`), `history`
-  (`[{role, content}]`) and `pipeline` (`single` / `staged`). Chat mode always uses the single pass, caps the target at
-  1.5 minutes, passes the recent conversation to the quick-cast and story prompts, and asks for a short reply instead
-  of a complete short play.
+  (`[{role, content}]`) and `pipeline` (`single` / `staged` / `hybrid` / `agent`). Chat mode always uses the single pass,
+  caps the target at 1.5 minutes, passes the recent conversation to the quick-cast and story prompts, and asks for a
+  short reply instead of a complete short play.
 - A request-level `pipeline` overrides `llm.pipeline` for that job.
 
-## [0.4.0](https://github.com/empty-sekai/ournotes-player/compare/v0.2.0...v0.4.0) - 2026-11-01
+## [0.4.0] - 2026-11-01
 
 ### Configuration and TTS
 
@@ -32,7 +184,8 @@ All notable changes to this package. Versions follow [Semantic Versioning](https
   provides the stages, BGM, models and character sheets for the full `POST /api/v1/generate` pipeline. The script is
   compiled into a new story on that site, then rendered with the site engine; `POST /api/v1/script/generate` still
   returns only the script.
-- Add `astrbot_plugin_ournotes_script`: the `/剧本生成` AstrBot command (aliases `/写剧本`, `/storygen`) submits
+- Add `astrbot_plugin_ournotes_script` (added mid-cycle and removed from this repository before release; see "Headless
+  render host only" below): the `/剧本生成` AstrBot command (aliases `/写剧本`, `/storygen`) submits
   `POST /api/v1/generate` with `wait: false`, reports phase progress, downloads the finished MP4 and sends it. It
   configures the host URL/API key, language, base story, duration, line limit, timeout, polling and progress intervals,
   video size warning and retained video count; a timeout cancels the host task.

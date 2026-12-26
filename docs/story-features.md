@@ -1,5 +1,11 @@
 # Story features
 
+> **Engine scope**: this page describes this repository's own product-story engine in `src/story/`, `src/live2d/` and
+> `src/engine/`, which runs when `siteEngine` is `false` (product sites configured via `paths.site` in the
+> `nnnotes.product/1` format). Default cloud-site and `paths.siteFormat` (`ournotes.story-manifest/2`) renders set
+> `siteEngine: true` and instead run the `StorySession` from the npm alias package `ournotes-player-site`
+> (`npm:ournotes-player@0.1.8`) served at `/site-engine/` (see [host.md](host.md)).
+
 The feature modules (`src/story/features/`) add the story commands beyond the core interpreter: camera and field
 effects, frames, stills, videos, particle effects, post effects, flashes, choices, voices and the chat phone. Their
 commands are registered when `src/story/features/index.js` loads; `installStoryFeatures(ctx, core)` prepares an
@@ -11,7 +17,7 @@ interpreter's commands, every `AdvCommand` has a handler (`registeredCommands()`
 | Commands | Game classes | Module |
 |---|---|---|
 | Shake, CameraShake | AdvShakeCommand, AdvCameraShakeCommand (DOTween shakes of the camera, the field, the still view and the talk window) | `commands/shake.js`, `features/shake.js` |
-| Tilt, Role, Pan, Angle, DoF | the camera rotation and depth-of-field commands | `commands/camera-rotate.js`, `commands/angle.js`, `commands/dof.js` |
+| Tilt, Role, Pan, Angle, DoF | the camera rotation and depth-of-field commands (`Pan` also rotates the character and background fields via field-rotation wrappers created on demand) | `commands/camera-rotate.js`, `commands/angle.js`, `commands/dof.js` |
 | MoveToRight, MoveToLeft, MoveToUp, MoveToDown, MoveToForward, MoveToBack, Forward, Back | the placement commands of the character field | `commands/placement.js` |
 | Brightness, RimLight, StageEnv | the field renderer's brightness, the characters' rim light, the stage environment | `commands/brightness.js`, `commands/stageenv.js` |
 | MotionLoop | a character's parameter loop | `commands/motionloop.js` |
@@ -31,6 +37,11 @@ The features resolve `story.json.parts.assets`, `.videos` and `.chat` products. 
 fields, canvas and camera settings; object ids identify textures, meshes, materials, clips and controllers.
 The story UI product supplies its canvas prefabs, and the font product binds text by TMP component id.
 A setting outside the implemented subset is reported with its object or node path when the feature is initialized.
+
+Runtime notes for this `src/` engine:
+
+- **`Focus` resets field rotation**: besides moving/rotating/zooming the camera and rotating per-slot character stages, `Focus` (`src/story/commands/camera.js`) tweens any active `fieldRotation` wrappers (created by `Pan` on the whole field and background fields back to `rotateY(0)`) over the same `Duration` and easing. A hard-cut `Focus` (`Duration: 0`) resets them immediately. The 0.1.8 `ournotes-player-site` package engine used on the `siteEngine: true` path does not contain this `Focus` field-rotation reset.
+- **Post-FX LUT caching**: `PostFX.buildLut` (`src/engine/postfx.js`) caches the built lookup table by a key covering all white-balance, color-filter, channel-mixer, lift/gamma/gain, shadows/midtones/highlights, split-toning inputs and curve object identities, skipping the LUT shader pass entirely on unchanged stacks.
 
 ## What is drawn
 

@@ -1,83 +1,94 @@
 # TTS 配置与试音
 
-宿主支持两个 TTS 后端，**不再读取 AstrBot 或其它机器人的配置文件**：
+宿主只读取自己的配置文件（`config.yaml` 的 `tts` 节，以及 `tts.voicesFile` 指向的音色表文件），支持两个 TTS 后端：
 
-- `gpt-sovits`（默认）：GPT-SoVITS 的 `api_v2` 接口（`POST /tts`），权重是服务端全局状态。
+- `gpt-sovits`（默认 provider）：GPT-SoVITS 的 `api_v2` 接口（`POST /tts`），GPT/SoVITS 权重是服务端全局状态。
 - `irodori`：Irodori-TTS-Server 的 OpenAI 兼容接口（`POST /v1/audio/speech`），参考音频 / LoRA adapter /
-  caption 跟着每个请求走。
+  caption / 采样参数跟着每个请求体走，服务端没有全局权重切换状态。
 
-音色、参考音频、GPT/SoVITS 权重或 LoRA、情绪参考全部写在本项目的配置里，可以单独备份、审查和迁移。两个后端的
-字段名与 [SekaiTheater](https://github.com/yonglanws/SekaiTheater) 的 `tts` 节一致，同一份音色表可以在两个后端之间切换。
+音色、参考音频、权重或 LoRA、情绪条目全部写在本宿主的配置里（`tts.defaultVoice` 加 `tts.voices` 或 `tts.voicesFile` 文件里的 `{ defaultVoice, voices }` 结构），可以单独备份、审查和迁移。音色条目的字段命名与 [SekaiTheater](https://github.com/yonglanws/SekaiTheater) 同源兼容（`characterName` 是 `name` 的别名、`emotion` 是 `label` 的别名），同一份 `voices.yaml` 基本可以原样在两个宿主之间复用；但宿主的包装结构不同（宿主顶层是 `tts`，`defaultVoice` 只接受三个键，具体差异见下文）。
 
-如果你原来用 AstrBot 的 GPT-SoVITS 插件，只需要把 `persona_storage` / `emotion_storage` 里的数据抄进
-`voices.yaml` 一次（字段对应见文末），之后 AstrBot 怎么改都不影响本项目。
+早期版本曾直接复用外部机器人配置或旧扁平字段，现在这些键已彻底停用：`tts.astrbotConfig`、`tts.characters`、`tts.defaultRefAudioPath`、`tts.defaultPromptText` 会被 `loadConfig` 报为迁移错误（`npm run check` 失败）并丢弃，运行时不再读取。从外部 GPT-SoVITS 生态迁移过来的用户，只需把数据一次性抄成下面的格式（字段对应见文末第 9 节），之后任何外部程序改配置都不影响本服务。
 
 ## 1. 先准备 TTS 服务
 
 ### GPT-SoVITS
 
 - GPT-SoVITS 已启动，`api_v2` 地址类似 `http://127.0.0.1:9880` 或 `http://192.168.1.10:9880`。
-- 每个角色至少有一段干净人声参考（5~15 秒），以及这段音频**逐字一致**的文本。
-- 参考音频和权重路径是 **GPT-SoVITS 服务端看到的路径**。本机路径只在服务也跑在本机时才对得上。
-- 需要切换 GPT/SoVITS 权重时，服务端一次只加载一组权重；宿主检测到 `gptWeightsPath`/`sovitsWeightsPath` 后会把
-  并发自动降为 1。**要么每个音色都配权重，要么都不配**：没有配权重的音色会沿用服务端当前加载的权重；混配时
-  `npm run check` 会警告。
+- 每个角色至少有一段干净人声参考（5~15 秒），以及这段音频**逐字一致**的文本（`promptText`）。两个后端都需要参考音频——只给 Irodori 配 `loraAdapter` 而没有参考音频也会被当成缺参考静音。
+- 参考音频和权重路径是 **TTS 服务端进程看到的路径**。宿主跑在容器/远端时，不要写宿主本机的 Windows 盘符路径，除非服务端也看得到该挂载路径。
+- 需要切换 GPT/SoVITS 权重时，服务端一次只加载一组权重：只要 `tts.voices` 里**任意一条**音色配了 `gptWeightsPath` 或 `sovitsWeightsPath`，宿主就会把 GPT-SoVITS 的合成并发强制降为 **1**（Irodori 不受影响、永不降并发）。**要么每个音色都配权重，要么都不配**：没配权重的音色会沿用服务端当前已加载的权重；混配时 `npm run check` 会给出权重混配 warning。
+- 切权重（`/set_gpt_weights`、`/set_sovits_weights`）只有 HTTP `>=500` 时才按可重试处理，`408`/`429` 切权重失败不走重试。
 
 ### Irodori-TTS
 
-Irodori-TTS-Server 提供 OpenAI 兼容的 `POST /v1/audio/speech`。`tts.baseUrl` 填**服务根地址**，不要带 `/v1`：
+Irodori-TTS-Server 提供 OpenAI 兼容的 `POST /v1/audio/speech`。`tts.baseUrl` 填**服务根地址**，不要自己带 `/v1`（客户端会自己拼 `${baseUrl去尾斜杠}/v1/audio/speech`；若填成 `http://127.0.0.1:8088/v1` 会请求到 `/v1/v1/audio/speech` 导致 404）：
 
 ```yaml
 tts:
   provider: irodori
   baseUrl: http://192.168.1.10:8088
   irodori:
-    model: irodori-tts
-    responseFormat: wav
-    numSteps: 40
-    cfgScaleText: 3.0
-    cfgScaleCaption: 3.0
-    cfgScaleSpeaker: 5.0
-    durationScale: 1.0
-    chunkingEnabled: true
-    chunkMinChars: 80
-    seed: -1
+    model: irodori-tts                 # 请求体顶层 model（默认 "irodori-tts"）
+    responseFormat: wav                # wav | mp3 | ogg；非 wav 会用 ffmpeg 转成 48 kHz WAV 再进缓存/混音
+    numSteps: 40                       # 默认 40
+    cfgScaleText: 3.0                  # 默认 3
+    cfgScaleCaption: 3.0               # 默认 3
+    cfgScaleSpeaker: 5.0               # 默认 5
+    durationScale: 1.0                 # 默认 1
+    speakerKvScale: 1.15               # 默认 1.15；设为 0（或负数）表示请求里省略 speaker_kv_scale 参数
+    speakerKvMinT: 0.9                 # 默认 0.9；仅 speaker_kv_scale > 0 时附带发送
+    speakerKvMaxLayers: 0              # 默认 0；仅整数 >0 且 speaker_kv_scale > 0 时发送（0 = 省略该字段）
+    timbreLockMode: normal             # normal（默认，普通句锁基础参考音）| off（解锁情绪参考音）
+    specialSceneCfgScaleCaption: 3.6   # 默认 3.6（specialScene 时 cfg_scale_caption 的下限）
+    chunkingEnabled: true              # 默认 true（发 chunking_enabled）
+    chunkMinChars: 80                  # 默认 80；>0 时发 chunk_min_chars
+    seed: -1                           # 默认 -1；只有整数 >=0 才发送 seed 字段，-1 省略交给服务端随机
+    defaultLoraAdapter: ""             # 音色没写 loraAdapter 时的全局默认 LoRA（服务端路径）
+    defaultCaption: ""                 # 音色 caption/promptText 都没有时的全局兜底 caption（见回退顺序）
+    emotionLabels: []                  # 非空会自动打开 tts.emotion.enabled，并把这些标签并入情绪候选列表
 ```
 
-- 每个请求自带 `ref_wav` / `ref_wavs`、`lora_adapter`、`caption`，服务端没有全局权重状态，所以并发不会被降为 1。
-- 参考音频、LoRA adapter 目录同样是**服务端路径**，而且必须是 Irodori 服务进程能看到的路径。GPT-SoVITS 和
-  Irodori 挂载不同时（例如 GSV 的 `/vol2/...` 不在 Irodori 的容器里），同一份 `refAudioPath` 会报
-  `No such file or directory`；这种情况在 `config.yaml` 的 `tts.voices` 里写同名条目、只覆盖 `refAudioPath`
-  即可（内联条目按字段覆盖 `voicesFile`）。
-- Irodori **只读日文**：中文剧本会先把台词翻成日文（`llm.translateForTts`，默认开）。没有假名的句子不会送去
-  合成，而是静音并计入 `tts.nonJapaneseLines`；`tts.required: true` 时这种句子会让任务失败。
-- `tts.textLang` 对 Irodori 不生效，目标语言固定为 `ja`。
-- 返回非 WAV（`mp3` / `ogg`）时宿主会用 ffmpeg 转成 WAV 再进音轨。
+- 每个请求自带 `ref_wav`（单参考，字段在 `irodori` 子对象内）或 `ref_wavs`（多参考数组，`irodori.ref_wavs` 与 `irodori.ref_wav` 互斥：非空 `refs` 优先发 `ref_wavs`，否则发单个 `ref_wav`）、`lora_adapter`、`caption`、`num_steps`、`cfg_scale_*`、`speaker_kv_*` 等，全部放在请求体的 **`irodori` 子对象**里（`chunking_enabled` 默认就会写入，所以 `irodori` 对象总存在）。顶层请求字段是 `model`、`input`（规范化后的朗读文本）、`response_format` 和 `speed`。
+- 参考音频、LoRA adapter 目录是 **Irodori 服务端进程能看到的路径**。如果 GSV 和 Irodori 挂载点不同，同一份 `refAudioPath` 在 Irodori 上可能报 `No such file or directory`；这种情况在 `config.yaml` 的 `tts.voices` 里写同名条目、只覆盖 `refAudioPath` / `refAudioPaths` 即可（内联条目按字段覆盖 `voicesFile`）。
+- Irodori **只读日文**（目标语言固定 `ja`，`tts.textLang` 不改变它的目标语言）：非日文剧本默认先用 LLM 把台词翻译成日文（开关是 **`llm.translateForTts`**，默认 `true`，env `OURNOTES_LLM_TRANSLATE`）。`llm.translateForTts` 关闭或翻译后仍不满足行级日文判定的句子，在 `tts.required: false`（默认）时静音跳过并计入 **API 结果 `tts` 报告对象**的 `nonJapaneseLines` / `nonJapaneseSpeakers`（同时打 warn 日志，**不写入顶层 job `warnings`**）；`tts.required: true` 时第一句非日文跳过就会直接抛错让整个任务失败。
+- 行级“算不算日文”的判定比“必须含假名”略宽，纯标点句还有特殊处理：准确公式与边界见[第 5 节](#5-语言与翻译)，caption 的清洗与假名过滤规则见 [`ttsCaption` 清洗与非日文过滤](#ttscaption-清洗与非日文过滤)。
+
+### 鉴权与网络前提（两个后端通用）
+
+- `tts.apiKeyEnv` **代码默认是 `""`（空字符串）**——这意味着即使你在环境里设了 `OURNOTES_TTS_API_KEY=xxx`，只要没告诉宿主去读这个变量名，请求里就不会带任何 API Key！
+  - 要让宿主发送 TTS Bearer 密钥，二选一：
+    - 在 `config.yaml` 写 `tts: { apiKeyEnv: OURNOTES_TTS_API_KEY }`（或任意你自定义的环境变量名）；
+    - 或设环境变量 `OURNOTES_TTS_API_KEY_ENV=OURNOTES_TTS_API_KEY`（这个环境变量的作用是**修改 `tts.apiKeyEnv` 的值**），然后在进程环境里提供 `OURNOTES_TTS_API_KEY` 的值。
+  - TTS 相关的环境变量只有这几个：`OURNOTES_TTS_ENABLED`、`OURNOTES_TTS_PROVIDER`、`OURNOTES_TTS_BASE_URL`、`OURNOTES_TTS_API_KEY_ENV`、`OURNOTES_IRODORI_MODEL`、`OURNOTES_IRODORI_NUM_STEPS`。`tts.timeoutMs`、`tts.retries`、`tts.concurrency`、`tts.voicesFile` **都没有环境变量映射**。
+- 本地/内网地址需要 `security.allowPrivateServiceEndpoints: true`（代码默认 `false`；若不开，默认 `http://127.0.0.1:9880` 本身就会报 `tts.baseUrl` 配置 error）。`init-config` 向导和 `config.example.yaml` 默认已把它设为 `true`。
+- **裸机不会自动读 `.env`**：把 TTS 密钥写进 `.env` 后，Docker Compose 会自动读取；裸机要用 `node --env-file=.env host/tools/tts-check.mjs ...` / `node --env-file=.env host/main.js`，或先在 Bash 执行 `set -a; . ./.env; set +a` 导出后再跑 `npm start` / `npm run tts:check`。
 
 ## 2. 最小配置
 
-`config.yaml`：
+`config.yaml`（GPT-SoVITS 示例；`textLang` 代码默认是 `auto`，这里演示日文 GSV 音色显式写 `ja`）：
 
 ```yaml
 security:
-  allowPrivateServiceEndpoints: true   # 本地/内网 GPT-SoVITS 需要；公网服务可设 false
+  allowPrivateServiceEndpoints: true   # 本地/内网 TTS 需要；纯公网服务可设 false
 
 tts:
-  enabled: true
+  enabled: true                        # 代码默认 true；.env.example 模板为无 TTS 快速启动设成了 false
   provider: gpt-sovits                 # gpt-sovits | irodori
   baseUrl: http://127.0.0.1:9880       # Irodori 填服务根地址（不要带 /v1）
-  textLang: ja                         # 这个音色模型说的语言；auto = 跟剧本语言（Irodori 固定 ja）
-  promptLang: ja                       # 参考音频的语言
+  textLang: ja                         # 代码默认 auto（跟剧本语言）；GSV 音色说什么语言就写什么语言（Irodori 目标固定 ja）
+  promptLang: ja                       # 参考音频默认语言（默认 "ja"）
   defaultVoice:
     refAudioPath: /srv/gpt-sovits/refs/default.wav
     promptText: 参考音频里说的话
+    # promptLang: ja                   # defaultVoice 只支持 refAudioPath / promptText / promptLang 三个键！
   voices: []
 ```
 
-只有 `defaultVoice` 时所有角色共用一个声音。要给角色分配音色，加 `voices` 或 `voicesFile`。
-
-切到 Irodori 只需要三处：`provider: irodori`、`baseUrl` 换成服务根地址、填上 `tts.irodori`（见上一节）。音色表里
-的 `refAudioPath` 可以直接复用；要更像角色再加 `loraAdapter`，要控制语气加 `caption`。
+- `tts.defaultVoice` **只接受** `refAudioPath`、`promptText`、`promptLang` 三个键（`config.js` 和 `voices.js` 都会丢弃其它键并给出 `unknown field` warning）。所以 `defaultVoice` **不支持** `refAudioPaths`、`caption`、`loraAdapter`：想给未命中角色配默认 LoRA 请用 `tts.irodori.defaultLoraAdapter`，默认 caption 用 `tts.irodori.defaultCaption`。
+- 只有 `defaultVoice` 时所有角色共用一个参考音色。要给角色分配独立音色，加 `tts.voices` 或 `tts.voicesFile`（`voicesFile` 相对路径相对**仓库根目录**解析，与 `config.yaml` 文件放在哪里无关；`voicesFile` 无 env 覆盖）。
+- 切到 Irodori 最少改三处：`provider: irodori`、`baseUrl` 换成服务根地址（不带 `/v1`）、确认音色有服务端可见的参考音频；`tts.irodori` 全套默认值已在上一节列出，不用逐项照抄。
+- `tts` 请求健壮性默认值（无 env）：`timeoutMs: 60000`（最小 `1000` ms）、`retries: 1`（范围 `0..5`；可重试的情况包括连接失败、超时、HTTP `408`/`429`/`>=500`、空音频响应，退避间隔依次为 `0.5s / 1s / 2s / 4s / 8s`。注意：HTTP 200 但 `content-type` 是 `application/json` 的错误 JSON 体不会按可重试处理）、`concurrency: 2`（范围 `1..16`；GPT-SoVITS 有任何一条音色配了权重时强制降为 1）。
 
 ## 3. 角色音色
 
@@ -96,7 +107,7 @@ tts:
 角色多时单独放 `voices.yaml`（推荐，`config.example.yaml` 里已有注释）：
 
 ```yaml
-# voices.yaml
+# voices.yaml（在 config.yaml 里写 tts.voicesFile: "voices.yaml"）
 defaultVoice:
   refAudioPath: /srv/gpt-sovits/refs/default.wav
   promptText: 参考音频里说的话
@@ -116,20 +127,21 @@ voices:
         promptLang: ja
 ```
 
-Irodori 的角色块（字段与 MSST 一致；`characterName` 是 `name` 的别名，`emotion` 是 `label` 的别名）：
+Our Notes 角色在 Irodori 下的角色块示例（与 `voices.example.yaml` 同款，`characterName` 是 `name` 的别名，`emotion` 是 `label` 的别名）：
 
 ```yaml
 # voices.yaml
 voices:
-  - characterName: 晓山瑞希
-    loraAdapter: /srv/Irodori-TTS/models/LoRA/PJSK/晓山瑞希/lora_adapter
-    refAudioPath: /srv/Irodori-TTS/models/LoRA/PJSK/晓山瑞希/emotion_refs/main.wav
-    caption: 落ち着いた、穏やかな口調で話している。
+  - characterName: 千早爱音
+    aliases: [爱音, 千早愛音, Chihaya Anon, anon]
+    loraAdapter: /srv/Irodori-TTS/models/LoRA/ournotes/千早爱音/lora_adapter
+    refAudioPath: /srv/Irodori-TTS/models/LoRA/ournotes/千早爱音/refs/main.wav
+    caption: 明るく、軽やかな口調で話している。
     numSteps: 32
     emotions:
       - emotion: 开心
-        refAudioPath: /srv/Irodori-TTS/models/LoRA/PJSK/晓山瑞希/emotion_refs/happy.wav
-        caption: 明るく、優しい口調で話している。
+        refAudioPath: /srv/Irodori-TTS/models/LoRA/ournotes/千早爱音/refs/happy.wav
+        caption: 嬉しそうに、弾むように話している。
 ```
 
 ```yaml
@@ -138,69 +150,143 @@ tts:
   voicesFile: "voices.yaml"
 ```
 
-`tts.voices` 与 `voicesFile` 同时存在时，同名条目按字段覆盖：`speedFactor`、`refAudioPath` 等写到哪个字段就覆盖哪个
-字段，`aliases` 合并；`emotions` 只有内联条目写了才替换。这样可以在 `config.yaml` 里临时改一个角色的语速，而不用
-动 50 个角色的主表。
+`tts.voices` 与 `voicesFile` 同时存在时，按同名（匹配规则同下）合并音色条目：同名字段内联值覆盖文件值，`aliases` 做并集合并；`emotions` 只有内联条目显式写了 `emotions` 才整体替换文件里的 `emotions`。这样可以在 `config.yaml` 里临时改一个角色的语速或换一套 Irodori 参考音频路径，而不用改主音色表。
 
-### 字段
+### 字段白名单与校验范围
 
-| 字段 | 必填 | 说明 |
+`voices[]` 允许出现的字段（其它未知字段会被报 `unknown field` warning 并忽略）：
+
+`name`（别名 `characterName`）、`aliases`、`refAudioPath`、`refAudioPaths`、`promptText`、`promptLang`、`gptWeightsPath`、`sovitsWeightsPath`、`loraAdapter`、`caption`、`speed`、`numSteps`、`speakerKvScale`、`speakerKvMinT`、`speakerKvMaxLayers`、`cfgScaleCaption`、`cfgScaleSpeaker`、`speedFactor`、`temperature`、`topK`、`topP`、`repetitionPenalty`、`fragmentInterval`、`emotions`。
+
+数值字段范围（越界会产生校验报错/规范化处理）：
+
+| 字段 | 允许范围 | 适用说明 |
 | --- | --- | --- |
-| `name` | 是 | 角色名；匹配时忽略空格、大小写和常见简繁/日文异体字 |
-| `aliases` | 否 | 模型名、角色卡日文名、罗马音等；会与 `story.personaDirs` 里同名角色卡的别名合并 |
-| `refAudioPath` | 否* | 参考音频路径；没有时回落到 `defaultVoice.refAudioPath` |
-| `promptText` | 建议 | 参考音频逐字文本；写错会明显影响音色 |
-| `promptLang` | 否 | 参考音频语言，默认 `tts.promptLang` |
-| `gptWeightsPath` | 否 | GPT 权重；与 SoVITS 权重一起切换 |
-| `sovitsWeightsPath` | 否 | SoVITS 权重 |
-| `refAudioPaths` | 否 | Irodori：多条参考音频；非空时发 `ref_wavs`，不再发 `ref_wav` |
-| `loraAdapter` | 否 | Irodori：PEFT LoRA adapter 目录（服务端路径） |
-| `caption` | 否 | Irodori：表演描述（日语）；不填时依次用 `promptText`、`tts.irodori.defaultCaption` |
-| `speed` | 否 | Irodori：角色语速，0.25~4；不填用 `tts.speedFactor` |
-| `numSteps` | 否 | Irodori：角色级推理步数；不填用 `tts.irodori.numSteps` |
-| `speedFactor` | 否 | GPT-SoVITS 语速，0.5~2 |
-| `temperature` / `topK` / `topP` | 否 | GPT-SoVITS 采样参数 |
-| `repetitionPenalty` | 否 | GPT-SoVITS 重复惩罚，0.5~2 |
-| `fragmentInterval` | 否 | GPT-SoVITS 分段间隔秒数，0~2 |
-| `emotions` | 否 | 每句情绪参考，见下；Irodori 情绪条目也接受 `refAudioPaths` / `loraAdapter` / `caption` / `speed` / `numSteps` |
+| `speedFactor` | `0.5` ~ `2` | GSV 主语速字段；Irodori 也会在没有 `speed` 时经回退链用到它 |
+| `speed` | `0.25` ~ `4` | Irodori 语速字段；**但未写 `speedFactor` 时也会回退进 GSV 的 `speed_factor`**（见下） |
+| `numSteps` | 整数 `1` ~ `200` | Irodori `num_steps`（`>0` 才发，否则回退 `tts.irodori.numSteps`） |
+| `speakerKvScale` | `0` ~ `3` | **仅角色级**有效；`>0` 时发 `speaker_kv_scale`，设 `0` 是**请求省略该参数、用服务端默认**（不是向服务端发显式关闭指令） |
+| `speakerKvMinT` | `0` ~ `1` | **仅角色级**有效；仅在 `speaker_kv_scale > 0` 时发送 |
+| `speakerKvMaxLayers` | 整数 `0` ~ `64` | **仅角色级**有效；仅在 `speaker_kv_scale > 0` 且为整数 `>0` 时发送 |
+| `cfgScaleCaption` / `cfgScaleSpeaker` | `0` ~ `10` | Irodori `cfg_scale_caption` / `cfg_scale_speaker`；**角色级和情绪/预设条目都支持**覆盖 |
+| `temperature` | `0` ~ `2` | **仅 GPT-SoVITS** 有效（Irodori 请求体不发送采样温度） |
+| `topK` | 整数 `1` ~ `100` | 仅 GPT-SoVITS |
+| `topP` | `0` ~ `1` | 仅 GPT-SoVITS |
+| `repetitionPenalty` | `0.5` ~ `2` | 仅 GPT-SoVITS |
+| `fragmentInterval` | `0` ~ `2` | 仅 GPT-SoVITS |
 
-`characterName` 可以代替 `name`，情绪条目的 `emotion` 可以代替 `label`：MSST 的角色块基本可以原样粘贴。两个后端
-共用一张表：GPT-SoVITS 忽略 Irodori 字段，Irodori 忽略权重和 `promptText`。
+`emotions[]`（或全局 `tts.emotion.presets[]`）允许出现的字段（`EMOTION_KEYS`）：
 
-\* 没有参考音频（`refAudioPath` 或 `refAudioPaths`）且没有 `defaultVoice` 时，这个角色的台词会静音；启动日志、
-`npm run check` 和 API 结果都会明确列出这些角色。
+`label`（别名 `emotion`）、`refAudioPath`、`refAudioPaths`、`promptText`、`promptLang`、`loraAdapter`、`caption`、`speed`、`numSteps`、`cfgScaleCaption`、`cfgScaleSpeaker`、`speedFactor`、`temperature`、`topK`、`topP`、`repetitionPenalty`、`fragmentInterval`。
+
+**情绪条目明确不支持** `gptWeightsPath` / `sovitsWeightsPath`（GSV 权重只在角色级切换，不会按情绪切权重），也**不支持** `speakerKvScale` / `speakerKvMinT` / `speakerKvMaxLayers`（这三个只读角色 `v` 上的值）。
+
+| 常用字段 | 必填 | 精确说明与回退 |
+| --- | --- | --- |
+| `name` / `characterName` | 是 | 角色名；规范化匹配时去空格/`·`/`・`并转小写 |
+| `aliases` | 否 | 日文名、罗马音、昵称等；会与 `story.personaDirs` 角色卡解析出的别名合并（有同名/变体保护，见“匹配顺序”） |
+| `refAudioPath` / `refAudioPaths` | 是* | 单条参考音频路径 / 多参考数组（多参考仅 Irodori 用 `ref_wavs`；GSV 用单 `refAudioPath`）。缺省回落 `defaultVoice.refAudioPath` |
+| `promptText` | GSV 必填对应文本 | GSV：必须与参考音频逐字一致，缺失影响发音质量。Irodori：**不作为逐字参考文本发送**，但在角色没有写 `caption` 时**会回退当作 Irodori 的 `caption`** 参与清洗（见下） |
+| `promptLang` | 否 | 参考音频语言，回退顺序：情绪 `entry.promptLang` > 角色 `v.promptLang` > `defaultVoice.promptLang` > `tts.promptLang`（默认 `"ja"`）。GSV 请求体使用；Irodori 不用 |
+| `caption` | 否（Irodori 核心） | Irodori 表演描述（建议日语）。精确回退顺序见下 |
+| `loraAdapter` | 否 | Irodori PEFT LoRA adapter 目录（服务端路径）；回退：情绪/预设 `entry.loraAdapter` > 角色 `v.loraAdapter` > `tts.irodori.defaultLoraAdapter`。**即使 `timbreLockMode: normal` 锁定参考音频，情绪条目的 `loraAdapter` 也会生效覆盖角色默认 LoRA！** |
+| `speed` / `speedFactor` | 否 | 见下方“语速优先级与夹紧” |
+| `emotions` | 否 | 角色情绪条目列表，见第 4 节 |
+
+\* **参考音频是合成的硬前提**：`hasVoiceReference` 只检查 `refAudioPath`（非空）或 `refAudioPaths`（非空数组），**只配 `loraAdapter` 不算有参考音频**！如果某角色解析后的 `refAudioPath`/`refAudioPaths` 为空：
+- `tts.required: false`（默认）：该句静音跳过，计入 `silentLines` / `silentSpeakers`（和日志）。
+- `tts.required: true`：合成抛错导致任务失败。
+- 已知配置提示不一致：`config.js` 的“未配音色”提示（`hasIrodoriLora`）在 Irodori 只配了 `defaultLoraAdapter` 而没有任何参考音频时不会提示缺失，但合成端仍会因缺参考音频静音。请始终给角色或 `defaultVoice.refAudioPath` 配上参考音频。
+
+#### Irodori `caption` 的精确回退顺序
+
+在 `VoiceBook.resolveFor` 与 `IrodoriClient.requestBody` 中（已对照代码实测），行级/音色 caption 按以下顺序确定，且**只在 Irodori 后端使用**：
+
+1. 第一优先：beat 上的行级 `ttsCaption`（非空字符串）经 `sanitizeIrodoriCaption(rawLineCaption)`（默认参数清洗，不强制假名）后非空 → 用它。
+2. 否则用 `fallbackCaption`：`pick("caption", v?.caption || v?.promptText || cfg.irodori?.defaultCaption || "")`，展开即：
+   - 命中了情绪/预设条目且其 `caption` 非空 → `entry.caption`；
+   - 否则角色 `v.caption`（非空）；
+   - 否则本角色 `v.promptText`（非空）；
+   - 都没有 → 全局 `tts.irodori.defaultCaption`。
+   该 `fallbackCaption` 是否再清洗取决于 `shouldSanitize = isIrodori && (!!rawLineCaption || lockMode === "normal" || specialScene)`：默认 `normal` 模式下会走 `sanitizeIrodoriCaption` 清洗（剥身份词与 120 字/4 分句截断）。
+3. **未命中命名音色（`v === null`，落 `defaultVoice`）时**：`v` 不存在，所以顺序直接变成 `entry.caption`（若命中预设）→ **`tts.irodori.defaultCaption`**——**不会读 `defaultVoice.promptText`**！`defaultVoice.promptText` 只供 GPT-SoVITS 的 `prompt_text` 使用。
+4. 最终在 `requestBody` 写进请求体前，若 `voice.caption` 非空还会再过一次 `sanitizeIrodoriCaption(voice.caption)`（默认参数），非空才写 `irodori.caption`。注意这里和 `resolveFor` 里都用的是**默认参数**（`requireKanaForCjk: false`），所以手写 `voices.yaml` 的中文/无假名 `caption` 不会被这里删掉；但 AI 生成的 `ttsCaption` 在前面阶段已被假名规则过滤过一次（仍可能被下游中文改写绕过，见 [ttsCaption 清洗与非日文过滤](#ttscaption-清洗与非日文过滤)）。
+
+#### 语速优先级与夹紧（两个后端差异很大）
+
+`resolveFor` 里 `speed` 的原始值 `rawSpeed` 精确顺序（高优先级在前）：
+
+1. 行级 `options.ttsSpeed`（即 beat 的 `ttsSpeed`，有限数字）；
+2. 情绪/预设条目 `entry.speed`；
+3. 情绪/预设条目 `entry.speedFactor`；
+4. 角色 `v.speed`；
+5. 角色 `v.speedFactor`；
+6. 全局 `tts.speedFactor`（默认 `1`）。
+
+Irodori 最终请求体里的 `speed`（`resolveFor` 先算一次，`requestBody` 再算一次夹紧，叠加结果如下）：
+- `specialScene: true`：夹紧到 **`0.85` ~ `1.18`**；
+- 否则，只要满足以下**任一**条件，就按常态范围 **`0.92` ~ `1.08`** 夹紧（四舍五入到 3 位小数）：行级写了 `ttsSpeed`、或 `timbreLockMode`（默认 `normal`）为 `"normal"`；
+  - 因此：**行级 `ttsSpeed` 即使在 `timbreLockMode: "off"` 下也会被夹到 `0.92~1.08`**（除非该行同时是 `specialScene: true`，那时夹到 `0.85~1.18`）；
+- 只有当 `timbreLockMode: "off"` 且非 `specialScene` 且该行没有写 `ttsSpeed` 时，`speed` 才**不夹紧**，直接用 `entry.speed` / `v.speed` 等原值（仍受配置字段校验 `speed` 0.25~4 / `speedFactor` 0.5~2 的边界约束）。
+
+跨后端兼容提醒（GPT-SoVITS 也会受 `speed` 影响）：
+- GSV 请求体发的是 `speed_factor: Number(voice.speedFactor ?? tts.speedFactor ?? 1)`，而 `resolveFor` 里 `speedFactor` 的计算是 `pick("speedFactor", v?.speedFactor ?? speed ?? 1)`。这意味着：**如果角色只写了 `speed`（比如 `speed: 1.25`）而没写 `speedFactor`，`v.speedFactor` 为空，就会用 `speed`（甚至行 `ttsSpeed`）回退填进 GSV 的 `speed_factor`**！反之，只要角色写了 `speedFactor`，GSV 就优先用 `speedFactor` 不受 `speed` 影响。
+- `loraAdapter`、`caption`、`refAudioPaths`、`numSteps`、`cfgScale*`、`speakerKv*` 等只发给 Irodori；GSV 请求体只发 GSV 自有字段（`text`、`text_lang`、`ref_audio_path`、`prompt_text`、`prompt_lang`、`speed_factor`、`top_k`、`top_p`、`temperature`、`repetition_penalty`、`fragment_interval`、`media_type`、`seed` 等）。
 
 ### 匹配顺序
 
-1. 精确匹配 `name` / `aliases`（忽略空格、大小写、简繁/日文异体字）。
-2. 包含匹配：`灯` 能匹配 `高松灯`，`そよ` 能匹配 `長崎そよ`。
-3. 都没有时使用 `defaultVoice`，并在 API 结果的 `tts.fallbackSpeakers` 中列出。
+`synthesizeStory` 给 `resolveFor` 传入的候选查找名依次是 `[line.voiceName, line.speakerName, line.castId]`（先尝试显式指定的 `voiceName`，再尝试说话人显示名，再尝试卡司 id）。对其中每个名字，`voiceFor` 依次：
 
-角色卡的别名会自动补进音色：`story.personaDirs` 里的 `高松燈`、`燈`、`tomori` 能让模型名 `高松燈` 找到
-`voices.yaml` 里的 `高松灯`。如果一个角色卡同时被主音色和变体音色（例如 `白祥`）匹配，只有名字与角色卡同名的
-那个音色会接收别名，避免精确名字被别的音色抢走。
+1. **精确匹配** `name` / `aliases`（经 `normName`：去空格、`·`、`・`，转小写并做兼容字符归一）。
+2. **双向包含匹配**：候选名与音色名/别名存在一方包含另一方即算命中（`灯` 能匹配 `高松灯`，`そよ` 也能匹配 `長崎そよ`）。
+   - 注意：包含匹配对**极短别名（尤其是单字符字母）**有风险——例如某个别名写成单字母 `A`，任何含字母 `a` 的罗马音都可能被它先撞到。别名尽量写 2 个字符以上或有区分度的完整名。
+3. 全部候选名都不命中时返回 `matched: false`，落到 `defaultVoice`（计入 `fallbackLines` / `fallbackSpeakers`）。
+
+角色卡别名自动合并进音色：加载音色表时，`story.personaDirs` 里同名角色卡解析出的 `aliases`（例如 `高松燈`、`tomori`）会合并到对应音色条目上。匹配角色卡时若一个角色卡同时被主音色和变体音色（例如 `白祥`）匹配，只让名字与角色卡同名的音色接收别名，避免精确名字被别的音色抢走。此外，`personaParser` 现在用 `explicitAliases` 门控特殊别名表（`50a9b56`/`c9e1bdf`），不再因为某角色卡正文提到了队友“墨提斯”“富士见夜子”等就把队友的别名塞进该角色卡——这同时保护了人设匹配和音色别名合并。
 
 ## 4. 情绪
 
-打开 `tts.emotion.enabled` 后，LLM 会先给每句台词选一个标签：
+先分清两个容易混淆的东西：**剧本自带的情绪标签**与 **LLM 自动判别情绪开关**。
 
-- 角色 `emotions` 里有这个标签且有 `refAudioPath` → 用情绪参考音频（音色和语气都变）。
-- 只有全局 `tts.emotion.presets` → 用 `speedFactor` / `temperature` 做语气差异，参考音频不变。
-- 标签不在任何列表里 → 回到普通音色。
+- 每一行 `say` beat 上的 `emotion` 字段（由 AI 配音导演 `voiceDirection` 或你自己手写脚本产出）**始终会被传给 `resolveFor`** 去匹配角色 `emotions[].label` 或全局 `tts.emotion.presets[].label`——**与 `tts.emotion.enabled` 是 `true` 还是 `false` 无关**。即使 `enabled: false`，剧本里写了 `emotion: 开心` 照样会套用 `开心` 的情绪条目。
+- `tts.emotion.enabled`（默认 `false`）只控制一件事：**是否额外调用 LLM（`judgeEmotions`，label `"tts-emotion"`，调用方固定温度 `0.2`）自动给台词判情绪**。
+  - 触发条件苛刻：只有 `config.emotion?.enabled` 为真、**并且** `!hasHarnessDirection` 时才运行——而 `hasHarnessDirection = lines.some(l => l.emotion || l.ttsCaption)`，即只要 AI 已经为**任意一行**产出了 `emotion` 或 `ttsCaption`，就跳过 LLM 情绪判别，直接沿用行标签！默认 `llm.voiceDirection: true` 时 harness 基本都会产出标签，所以 LLM `judgeEmotions` 很少真正被调用。
+  - 如果 `tts.irodori.emotionLabels` 非空，`config.js` 会自动把 `tts.emotion.enabled` 设为 `true`，同时 `labelsFor` 也会把这些标签并入候选标签列表。候选标签总集 `labelsFor` = 角色 `v.emotions` 的 label + 全局 `presets` 的 label + `emotion.labels` + `irodori.emotionLabels` 去重。
+  - LLM 情绪判别出错不抛异常、不中断任务，只是拿不到新标签并回落到普通/已有标签，随后经 `smoothEmotions` 平滑。
 
-Irodori 下：
+命中某个 `emotion` 标签后（`resolveFor` 在 `v.emotions` 里先找同名 `label`，找不到再去全局 `cfg.emotion.presets` 找同名 `label`，**角色条目优先于全局同名 preset**），各参数按 `pick(key, fallback)` 规则：只有 `entry[key]` 不是 `undefined` / `null` / `""` 才覆盖 fallback。
 
-- 情绪条目除了 `refAudioPath`，还可以只写 `caption` / `refAudioPaths` / `speed` / `numSteps`；没写的字段沿用角色
-  默认值，所以换语气不会丢掉角色的 LoRA。
-- `tts.irodori.emotionLabels` 非空时自动打开情绪标注，并把这些标签并入可选列表（MSST 的写法）。
-- 全局 presets 的 `speed`（或 `speedFactor`）会映射到 Irodori 的语速；`temperature` 只对 GPT-SoVITS 生效。
-- Irodori 下发给情绪判断的标签只保留“这个卡司里真的配有 caption/参考音频”的那些，避免选到全局标签后语气
-  毫无变化；如果整个卡司都没有 Irodori 情绪条目，才退回全部标签。
+### GPT-SoVITS 与 Irodori 的情绪作用差异
+
+- **GPT-SoVITS**：
+  - 角色 `emotions` 里有该标签且有 `refAudioPath` → 用情绪参考音频覆盖基础 `refAudioPath`（音色和语气都可能变，前提是参考音属于同一角色音色）。
+  - 情绪条目或全局 preset 的 `speedFactor`、`temperature`、`topK`、`topP`、`promptText` 等按 `EMOTION_KEYS` 覆盖。
+- **Irodori 与音色锁（`timbreLockMode`，默认 `"normal"`）**：
+  - `lockTimbre = isIrodori && lockMode === "normal" && !specialScene`。在默认 `normal` 模式下的普通句：
+    - **锁定基础参考音频**：`refAudioPath` 锁为基础 `v.refAudioPath`（或 `defaultVoice.refAudioPath`），`refAudioPaths` 锁为基础参考数组——情绪条目里的 `refAudioPath` / `refAudioPaths` **不会生效**！这样设计是为了避免换参考音导致音色漂移。
+    - **仍然生效的情绪字段**：`caption`（表演描述）、`speed` / `speedFactor`（经夹紧）、`numSteps`、`cfgScaleCaption` / `cfgScaleSpeaker`，以及 `loraAdapter`（注意：`loraAdapter` **不被** `lockTimbre` 拦截，情绪条目写了不同 `loraAdapter` 照样换 adapter——换情绪后音色变了先查它！）。
+  - **想解锁情绪参考音频**：设 `timbreLockMode: "off"`（解锁所有句子的情绪参考音，同时非行级语速不再夹紧到 0.92~1.08），或只对个别高潮句标 `specialScene: true`（只解锁该句的情绪参考音频并放宽语速夹紧到 `0.85~1.18`）。
+  - `specialScene` 的效果与配额：
+    - 配额上限（在归一化、配音导演和 `ttsText` 对齐多处执行）：说话行数 `n >= 7` 时最多 `floor(n * 0.15)`（15%）句 `specialScene: true`；`n < 7`（且 `n > 0`）时最多 **1** 句。超出配额时按强度打分保留高分句（`!`/`！` 数量、cry/shout/whisper/泣/叫/囁 等强度词命中 caption/emotion 加分、同分略偏好靠后高潮句），其余降级为 `specialScene: false` 并把语速重新按常态夹到 `0.92~1.08`。
+    - `specialScene: true` 的请求提升：解锁情绪 `refAudioPath`/`refAudioPaths`，语速夹紧范围放宽到 `0.85~1.18`，同时强制提高 CFG：`cfg_scale_caption = max(当前值或 3, tts.irodori.specialSceneCfgScaleCaption 或 3.6)`（默认下限 `3.6`），`cfg_scale_speaker = max(当前值或 5, 4.5)`（硬下限 `4.5`）。
+  - 全局 `presets` 里的 `speedFactor` / `speed` 会经上面的语速回退链映射到 Irodori 的 `speed`；`temperature` / `topK` / `topP` 只对 GPT-SoVITS 生效，Irodori 请求体不发这些采样参数。
+
+#### Irodori 情绪判别候选标签的 `usable` 过滤（精确规则）
+
+只有在触发 LLM `judgeEmotions` 且 provider 为 Irodori 时，代码会先用 `usable` 集合过滤 `offered` 标签：
+
+- `usable` 从**整张 `config.voices` 音色表**（不是当前剧本的卡司！）收集所有写了非空 `entry.caption || entry.refAudioPath || entry.refAudioPaths.length > 0` 的情绪条目的 label。
+- 当 `usable.size > 0`（全表任意角色配了至少一个带 caption/参考的情绪条目）时：执行 `labels = offered.filter(l => usable.has(l))`——如果过滤后 `labels` 变成空数组（例如配了 Irodori 情绪条目的是别的角色，而当前角色可用的 `offered` 与它们没交集），`if (labels.length)` 为假，**会直接跳过这次 LLM 情绪判别，而不是退回全部标签**。
+- 只有当 `usable.size === 0`（整张音色表没有任何带 caption/参考的情绪条目）时，才保留全部 `offered` 标签不做过滤。
+
+这与旧文档和代码部分注释说的“按当前卡司过滤、卡司没有才退回全部”不一样，属于当前真实行为（已列入问题清单）。如果你的角色情绪标签没被 LLM 自动选上，优先检查全局音色表里其它角色的情绪条目是否影响了 `usable` 交集，或直接依赖 harness 的 `emotion` 标签。
+
+情绪配置示例：
 
 ```yaml
 tts:
   emotion:
-    enabled: true
+    enabled: true   # 注意：只有没有任何行带 emotion/ttsCaption 时才会触发 LLM 判别；harness 标签本身始终生效
     labels: [日常平静, 开心喜悦, 低落悲伤]
     presets:
       - { label: 日常平静, speedFactor: 1.0, temperature: 1.0 }
@@ -208,31 +294,146 @@ tts:
       - { label: 低落悲伤, speedFactor: 0.93, temperature: 0.9 }
 ```
 
-情绪标注失败不会中断任务，只会回落到普通音色。
+## ttsCaption 清洗与非日文过滤
+
+本节专门说明 `ttsCaption`（AI 为单句写的表演描述文本，beat 字段名是 `ttsCaption`，不是 `voices.yaml` 里的 `caption`）的清洗规则、非日文过滤边界和当前已知缺口。
+
+### 1. `sanitizeIrodoriCaption` 做了什么
+
+所有 Irodori caption 清洗都走 `host/tts/irodoriControl.js` 的 `sanitizeIrodoriCaption(caption, { maxChars = 120, maxClauses = 4, requireKanaForCjk = false })`，处理顺序严格如下：
+
+1. 换行（CRLF/LF）替换成空格并 `trim`。
+2. **身份 / 年龄 / 性别 / 基础音色词剥离**（`IDENTITY_PATTERNS`）：这是刻意设计——音色本身由参考音频或 LoRA 决定，caption 里写“少女声”“低音”容易和参考音冲突导致音色漂移。会被剥掉的典型内容包括：
+   - 年龄段/身份名词（可带可选修饰与 `の声`/`声質`）：如 `若い女性`、`少女`、`お姉さん`、`おばさん`、`子供` 等；
+   - 音色名词组合：如 `低い声`、`高めの声質`、`アニメ声`、`ハスキーな声`、`甘い声` 等；
+   - 性别声标签与英文组合：如 `女声`、`男声`、`イケボ`，以及 `young female voice`、`deep male voice` 等英文短语。
+3. 清理剥离后残留的连续空格、句首/句尾悬挂助词和标点；若结果为空返回 `""`。
+4. **可选的汉字假名校验**（仅当 `requireKanaForCjk: true` 时执行）：如果文本含至少一个汉字（Unicode `\p{Script=Han}`，包含 `々`/`〇` 等）**且**不含任何 `[ぁ-んァ-ヶ]` 区间字符，则返回 `""`（整条 caption 被丢弃）。
+   - **区间细节（排障高频）**：`[ぁ-んァ-ヶ]` 是 `U+3041..U+3093`（标准平假名）加 `U+30A1..U+30F6`（标准片假名，含 `ヴ` `U+30F4`）。它**不包含**：`ゔ`（`U+3094`）、`ゕ`/`ゖ`、长音符号 `ー`（`U+30FC`）、半角片假名（`U+FF66`~`FF9D`）、中点 `・`。所以一个只写 `"ヴ"` 能过、`"ー"` 或半角 `"ｳﾞ"` 不算假名。
+   - 因为判的是“含 Han 且无假名”，所以：
+     - 纯英文/拉丁字母或纯数字 caption（**没有汉字**）会通过这条规则保留（例如 `"calm and warm delivery"`）；
+     - 无假名的纯日文汉字词（例如 `"静寂"`）和中文表演描述（例如 `"声音低沉轻缓地"`、`"低沉 low"`）都会被判为非日文而丢弃；
+     - 如果某段文字里的假名只出现在刚被第 2 步剥掉的身份词里（剥完假名没了、只剩汉字），它同样会被丢弃——先剥身份词再查假名的顺序是刻意的。
+5. 分句数上限 `maxClauses`（默认最多 **4** 个以 `。、！？!?` 结尾的分句）与总字符上限 `maxChars`（默认 **120** 字）截断：超长时若后半段有 `。` 或 `、` 优先在标点处断句，否则直接硬截断。
+
+### 2. `requireKanaForCjk: true` 在哪 3 个地方生效，丢弃时各是什么表现
+
+| 触发位置 | 阶段 | 丢弃时的具体行为 |
+| --- | --- | --- |
+| `storyWriter.js` 的 `normalize`（对 `say` beat 的 `ttsCaption`） | 故事初归一化（`single` 的 `prepareScript`/`generateSingle` 路径和 staged 各归一化点都会调用），**在配音导演 `runVoiceDirection` 之前** | 清洗结果非空才保留/覆盖，为空则**直接 `delete b.ttsCaption`（静默删除，不写 warning）** |
+| `staged.js` 的 `normalizeVoiceDirection`（被 `applyVoiceDirection` 调用） | 配音导演结果应用时（仅 staged/hybrid/agent 管线） | 若清洗前非空、但被假名规则清空，往 `stageWarnings`（最终进生成结果的 `warnings` 数组）push 一条 **`{ code: "nonJapaneseTtsCaption", message: 'line <target.id>: dropped non-Japanese ttsCaption "<清洗后文本>"' }`**；归一化 direction entry 里不写 `ttsCaption`，`applyVoiceDirection` 也不会覆盖 `beat.ttsCaption`（若之前 beat 上还有初归一化存活的 `ttsCaption`，保持原状） |
+| `staged.js` 的 `applyDirectorReviewPatches` | 导演终审补丁（仅当 `llm.directorReview: true` 或请求 `directorReview: true`） | 直接把 `beat.ttsCaption = sanitizeIrodoriCaption(..., { requireKanaForCjk: true })`——**被过滤时赋成空字符串 `""`**（不是 delete 键），**不加 warning**，且仍计入 `touched` / `applied` 补丁条数（从而触发 `storyWriter` 在终审后重跑一次 `postFix`） |
+
+### 3. 哪些地方不做假名过滤
+
+- `ttsText.js` 的 `alignScriptTtsEmotionsAndCaptions`（见下方已知缺口）；
+- `tts.js` 的 `VoiceBook.resolveFor`（行 `ttsCaption` 与 `fallbackCaption` 都用默认参数清洗）；
+- `tts.js` 的 `IrodoriClient.requestBody`（对 `voice.caption` 也是默认参数清洗）。
+
+因此：
+- 运维手写在 `voices.yaml` / `tts.voices` 里的 `caption`（以及 `defaultCaption`、`promptText` 回退）**不会被假名规则清掉**——你可以给固定角色写中文或英文控制词（只要服务端接受），只有 AI 生成的 `ttsCaption` 会被前置规则过滤。
+- TTS 发送前的预检只检查朗读正文 `synthText` 是否日文，**从不检查 `caption`**——只要 caption 字符串非空就会放进请求体发给 Irodori。
+- 假名过滤只针对 `ttsCaption` 字段，不影响中文 `emotion` 标签（情绪标签靠 `voices[].emotions` / `presets` 的中文 `label` 匹配）、不影响 `ttsText` 正文、也不影响 GSV 的 `promptText`。
+- 某行的 AI `ttsCaption` 被丢弃后，这行不会因此静音，也不会丢掉音色：它退回 `fallbackCaption`（情绪 `caption` → 角色 `caption` → 角色 `promptText` → `tts.irodori.defaultCaption`），并继续沿用该行的 `emotion` 标签和语速设置。
+
+### 4. 已知下游缺口：过滤后的 `ttsCaption` 仍可能变成中文（代码未改）
+
+`c9e1bdf` 在前面 3 个点加了假名过滤，但 staged 后续的校验循环会执行 `validateAndFixStory` → `repairActingHygieneInvariants`（`officialLinter.js:807`）→ 调用 `host/ai/ttsText.js` 的 `alignScriptTtsEmotionsAndCaptions`：
+
+- 该函数在 `:161` 用**默认参数**（无 `requireKanaForCjk`）清洗 caption；
+- 并且在 `:189-196` 把被它判定为“与台词情绪矛盾”的 caption **硬编码改写成中文短语**：例如 `"轻快略带打趣地"`、`"自然柔和地"`、`"语速略紧地"`、`"声音低沉轻缓地"`——其中 `"声音低沉轻缓地"` 正是本次新增单测里用来断言“应被丢弃的中文样例”！
+- 它的矛盾判定正则会误伤合法日文 caption：`NEGATIVE_CAPTION_RE` 包含单字 `怒`（会命中正常的 `"怒りながら"`），`HAPPY_CAPTION_RE` 包含日文 `楽しそう|嬉しそう|朗らか`（会命中 `"少し楽しそうに"`）。已在内存实测：
+  - 生气台词上的 `"少し楽しそうに、軽く話している。"` 被改写成 `"语速略紧地"`；
+  - 开心台词上的 `"少し怒りながら、抑え気味に話している。"`（因含 `怒` 命中负面正则）被改写成 `"自然柔和地"`。
+- 由于发生在 `normalizeVoiceDirection` **之后**，这些中文短语不会再经过假名过滤；随后 TTS 层 `resolveFor`/`requestBody` 用默认参数清洗也照样保留纯中文，并原样放进 `body.irodori.caption` 发给 Irodori 服务端。
+
+建议后续修复方向（本次按边界未改业务代码）：把 `ttsText.js` 这几条替换文案改成自然日语短句，并在 `ttsText.js` 及 `resolveFor`/`requestBody` 统一假名规则。在此之前排查 Irodori 行为异常时，如果发现请求体里 `caption` 是这 4 个固定中文短语之一，就是踩到了这个已知缺口，而不是 `requireKanaForCjk` 没生效。
 
 ## 5. 语言与翻译
 
-- `tts.textLang: auto`（默认）按剧本语言合成。
-- `tts.textLang: ja` 且剧本是中文时，宿主先用 LLM 批量翻译成日文再合成；`llm.translateForTts: false` 可关闭。
-- `textLang` 必须和**音色模型实际说的语言**一致。中文剧本配日文音色时通常设 `ja`，不要设 `auto`。
-- `provider: irodori` 时目标语言固定 `ja`，`textLang` 不参与。翻译失败的句子如果没有假名，会被跳过而不是
-  用中文音素硬读；这种句子计入 `tts.nonJapaneseLines`，API 结果里还有 `nonJapaneseSpeakers`。
+### 目标语言 `to` 的计算
+
+- GPT-SoVITS：`to` 取 `tts.textLang`（代码默认 `"auto"`）——当 `textLang` 为空或 `"auto"` 时，`to` 跟随剧本语言 `from`（`langBase(script.language || catalog.language)`）；`textLang` 设成具体语言（如 `"ja"`、`"zh"`）且与 `from` 不同时，先把行翻译到该语言再合成。`textLang` 必须和**音色模型实际说的语言**一致：中文剧本配日文 GSV 音色通常设 `textLang: ja`。
+  - 注意一个配置组合后果：如果你设了 `textLang: ja`，但同时把 `llm.translateForTts: false` 关掉，宿主会**跳过 LLM 翻译**却照样把中文原文发给 GSV 并标 `text_lang: ja`——声音会用日文音素硬读中文。关掉翻译时请确认行本身已是目标语言（或行上已手写好 `ttsText`）。
+- Irodori：`to` 恒为 `"ja"`，**不参与 `tts.textLang`**。`tts.textLang` 对 Irodori 的影响仅限其配置值会进入 GSV 相关的逻辑分支或缓存键差异（Irodori 缓存键用 `provider: "irodori"` 与 `voice.key`/`irodori` 参数，见第 7 节），实际目标语言永远是日文。
+
+### 翻译流程（`llm.translateForTts`）
+
+- 翻译开关是 **`llm.translateForTts`**（默认 `true`，env `OURNOTES_LLM_TRANSLATE`；YAML 里写在 `llm:` 节下，写成 `tts.translateForTts` 会报 `unknown setting`）。管线调用 `synthesizeStory` 时把 `config.llm.translateForTts` 作为 TTS 运行内存参数的 `translateForTts` 传入。
+- 当 `translateForTts !== false && from !== to` 时，对**没有非空 `ttsText`** 的行批量调用 LLM `translateLines`（stage/label 为 `"tts-translate"`，调用方固定 `opts.temperature: 0.25`，可用 `stageModels["tts-translate"]` 覆盖模型/`maxTokens`/`extraBody`/`reasoningEffort`，但 `temperature` 会被调用方 0.25 覆盖）。行上已经写了 `ttsText` 的会**绕过 LLM 翻译直接作为可信文本**送入后续规范化与预检。
+- `translateLines` 的容错：`!llm?.available` 或 LLM 调用报错 / JSON 结构不匹配时**不抛错**，返回原始文本并打 warning。
+
+### Irodori 文本规范化与行级日文门（精确代码行为）
+
+每行进入预检前，先对文本执行 `normalizeIrodoriSpeechText(text, { caption, emotion })`：
+
+> **记号说明**：为避免文档里混入图形符号，下文涉及具体 emoji 字符的位置统一用 JS `\u{...}` 码点转义写法表示（例如 `"\u{1F62D} うっ……"` 代表代码里哭脸 emoji 加空格与日文文本的字符串）。代码实际匹配和发给 TTS 服务端的是对应的 Unicode emoji 字符本身。
+
+1. 去换行符并 `trim`；删除 7 个被认为不安全/出戏的 emoji（`\u{1F975}`、`\u{1F445}`、`\u{1F48B}`、`\u{1F634}`、`\u{1F964}`、`\u{1F974}`、`\u{1F443}`）。
+2. 对白名单 `CURATED_IRODORI_EMOJIS`（Irodori 官方表情调色板中筛选出的安全表情）内的行内 emoji **每行最多保留 2 个**（`maxEmojis = 2`）。
+3. 折叠连续空格再 `trim`；然后用 `NON_VERBAL_STRIP_RE` 测试去掉空白/标点/括号/破折号/省略号/`・`/`っ`/`ッ` 促音及变体选择符/ZWJ 后的残余是否为空。**如果残余为空（典型如纯标点行 `"……"`、`"……！"`、`"！"` 或孤立促音 `"っ"`）**，则调用 `pickNonVerbalCue` 按 `caption` / `emotion` / 原文线索把它替换成带假名的拟声语气提示：
+   - 哭线索（`泣`/`涙`/哭 emoji 等）→ `"\u{1F62D} うっ……"`；
+   - 喘息/奔跑线索 → `"\u{1F32C}\u{FE0F} はっ……"`；
+   - 叹气/疲惫线索 → `"\u{1F62E}\u{200D}\u{1F4A8} ふぅ……"`；
+   - 惊讶/紧张线索或原文含 `!`/`！`/`っ` → `"\u{1F62E} あっ……"`；
+   - 默认 → `"\u{1F62E}\u{200D}\u{1F4A8} ふぅ……"`。
+   **所以纯标点行会被转换成带假名的语气提示并送去合成，绝不会因为“无假名”而被跳过**。只有文本本身就是空白 `""` 时 `synthText` 才会是空字符串。
+
+然后 `synthesizeStory` 计算行级 `japaneseLine`（在规范化之后的 `synthText` 上判断）：
+
+```
+hasKana(text)           = /[\u3040-\u30ff\u31f0-\u31ff]/.test(text)   // 注意这个区间含 ー、・、ゔ、半角长音等，比 caption 区间宽
+isJapaneseSpeechText(t) = hasKana(t) || /[\u3400-\u9fff]/.test(t)     // 有假名 OR 有汉字（CJK 统一表意文字）
+speaksJapanese          = (to === "ja") && (from === "ja" || translated)
+japaneseLine            = hasKana(synthText) || ((speaksJapanese || !!line.ttsText) && isJapaneseSpeechText(synthText))
+```
+
+由此得出几条重要结论（修正旧文档“没有假名的句子不会送去合成”的过度简化说法）：
+1. **只要规范化后的句子还带假名（`hasKana` 为真）**，无论 `from` 是什么、翻译有没有成功，都会直接送 Irodori 合成。
+2. **无假名的纯汉字句**（如日文「了解」「大丈夫」或中文汉字句）能不能送，取决于 `(speaksJapanese || !!line.ttsText)`：日文剧本（`from === "ja"`）、翻译被标记为成功（`translated === true`）、或者该行显式写了 `ttsText` 时，纯汉字句**会**送合成（Irodori 能读日文汉字词）；只有中文原文既无假名又无 `ttsText` 且未标记翻译时才不会进这里。
+3. **已知翻译失败漏洞**：`synthesizeStory` 在调用 `translateLines` 返回后**无条件执行 `translated = true`**，不检查 `translateLines` 到底是真的翻译成功还是失败返回了原文！因此非日文剧本里，一句翻译失败返回的中文原文即使没有假名，只要含汉字（`isJapaneseSpeechText` 为真），也会因 `speaksJapanese` 为真而被送进 Irodori 用日文硬读中文汉字。真正能被非日文分支拦下跳过的，主要是翻译失败后返回的**既无假名又无 CJK 汉字**的文本（如纯英文/拉丁字母句、纯 ASCII 句）——纯标点句早在前面就被转成拟声提示送出去了。
+4. 不满足 `japaneseLine` 的行：`tts.required: true` 时在 per-line try/catch 之外直接抛 `TTSError("Irodori reads Japanese only...")` 终止整个任务；`false` 时 `nonJapaneseLines++`、加入 `nonJapaneseSpeakers`、打 warn 日志并静音跳过。注意该 warn 日志字符串里提示用户“enable `tts.translateForTts`”是**代码里的字符串笔误**（真实 YAML 键是 `llm.translateForTts`）。
 
 ## 6. 检查与试音
 
+### 裸机运行命令（注意 `.env` 与 `tts.enabled` 前提）
+
 ```sh
-npm run check                         # 配置、站点、ffmpeg、Chrome、音色数量、缺失参考
-npm run tts:check                     # 列出音色表
-npm run tts:check -- --voice 高松灯    # 只看一个角色
-npm run tts:check -- --synthesize     # 每个音色合成一句，写到 output/tts-check/*.wav
-npm run tts:check -- --synthesize --voice 高松灯 --emotion 开心喜悦
-npm run tts:check -- --synthesize --voice 高松灯 --text "ありがとう！"
+# 裸机不自动读 .env：要么在 Bash 先 set -a; . ./.env; set +a，要么用 node --env-file=.env 显式传入（要求 .env 文件存在）
+
+# npm run check：收集所有配置错误、未知键拼写建议、旧 TTS 字段迁移提示、参考音频缺失与共享别名警告
+node --env-file=.env host/tools/check.mjs
+
+# npm run tts:check 等价入口（列音色或加 --synthesize 试音）
+node --env-file=.env host/tools/tts-check.mjs
+node --env-file=.env host/tools/tts-check.mjs -- --synthesize    # 若直接 node 调用脚本则不需要中间的 --：
+node --env-file=.env host/tools/tts-check.mjs --synthesize --voice 高松灯 --emotion 开心喜悦 --text "ありがとう！" --out output/tts-check
+
+# 已在 shell 导出 .env（或在 Docker 容器内）时，直接用 npm scripts 更顺手：
+npm run check
+npm run tts:check
+npm run tts:check -- --voice 高松灯
+npm run tts:check -- --synthesize
 ```
 
-试音会显示当前 provider、服务地址和音色表；Irodori 下还会显示 model / steps / seed，并把 `weights` 列换成 `lora`。
-失败会打印服务端的 HTTP 状态和响应片段。Irodori 只接受日文，`--text` 请写日文。
+**`tts-check` 的前置硬性条件（列表模式也一样）**：`host/tools/tts-check.mjs` 在检查 `--synthesize` 标志**之前**就先检查 `tts.enabled` 和 `tts.baseUrl`——只要 `tts.enabled` 为 `false`（`.env.example` 模板默认就是 `false`！）或 `tts.baseUrl` 为空，**即使不加 `--synthesize` 只想列出音色表，也会报错并退出码 1**。列表模式满足这两项后**不会发送任何 TTS HTTP 请求**（也不会因缺参考音频而无网络超时），音色列表从配置与 `voicesFile` 构建（即使 `voices` 为空只有 `defaultVoice` 也能列出并以 0 退出）。
 
-生成故事时，API 结果和 `.story.json` 会带 TTS 报告：
+支持的命令行参数：
+- `--config <path>`：指定配置文件路径（默认 `OURNOTES_CONFIG` 或 `<仓库根>/config.yaml`）。
+- `--voice <名称>`：只看/只试某个音色；`--emotion <标签>`：指定情绪标签；`--text <文本>`：自定义试音文本。
+- `--out <目录>`：试音输出目录（默认 `<paths.output>/tts-check`，通常是 `output/tts-check`）。
+- `--json`：以 JSON 格式输出结果（方便脚本解析）。
+- `--synthesize`：真正调用 `client.synthesize` 逐音色合成试听。任一音色合成失败或没有任何内容可合成时退出码为 **1**（全部成功为 0）。
+
+试音会显示当前 provider、服务地址和音色表；Irodori 下还会显示 model / steps / seed，并把权重列换成 LoRA 信息。失败会打印服务端 HTTP 状态和响应片段。
+
+关于 `--synthesize` 时的日文预检：`--synthesize` 直接调用 `client.synthesize`，**不经过** `synthesizeStory` 的 `japaneseLine` 行级日文门，只经过 `IrodoriClient.synthesize` 内部的 `isJapaneseSpeechText` 预检——而后者判定的是**“有假名 OR 有汉字”**。所以：
+- 给 Irodori 试音时 `--text` 请写完整日文台词（带假名最稳）。
+- 纯汉字中文（如 `--text "你好"`，含汉字）会通过这个预检发给服务端、被当成日文汉字硬读而不是报错拦截；纯标点则会被转成拟声提示发出去。
+
+### 生成故事时的 TTS 结果报告
+
+API 同步/异步结果与 `.story.json`（API 写的任务 story 包装文件）里带 `tts` 报告对象：
 
 ```json
 {
@@ -245,48 +446,66 @@ npm run tts:check -- --synthesize --voice 高松灯 --text "ありがとう！"
 }
 ```
 
-- `silentLines > 0`：有角色没有参考音频；看 `silentSpeakers`。
-- `fallbackLines > 0`：有角色没有匹配到命名音色，用了默认音色；看 `fallbackSpeakers`。
-- `failedLines > 0`：请求失败且重试耗尽；看 `failedSpeakers` 和日志。
-- `nonJapaneseLines > 0`：Irodori 没有收到日文，这一句被跳过；看 `nonJapaneseSpeakers`，检查 `translateForTts`。
+再次强调：下面这些都是**结果 `tts` 报告对象**的字段（`tts.silentLines`、`tts.nonJapaneseSpeakers` 等在文档/排障里表示报告字段），**不是 `config.yaml` 里的配置键**，也不要到顶层 `warnings` 里找它们（`tts.required: false` 时计数和 `*Speakers` 不写进顶层 job `warnings`，只通过 logger.warn 输出并由结果 `tts` 字段返回；`tts.required: true` 时中途失败直接抛错、没有这份报告）：
+
+- `silentLines > 0`：有句子因为缺参考音频而静音；看 `silentSpeakers` 找角色，检查 `refAudioPath` / `refAudioPaths` / `defaultVoice.refAudioPath`。
+- `fallbackLines > 0`：有角色没匹配到命名音色、用了默认音色；看 `fallbackSpeakers`。
+- `failedLines > 0`：请求失败且重试耗尽（在 `tts.required: false` 下）；看 `failedSpeakers` 和宿主 warn 日志。
+- `nonJapaneseLines > 0`：Irodori 下行未通过 `japaneseLine` 门而被跳过；看 `nonJapaneseSpeakers`，检查 `llm.translateForTts` 或源句语言。
 
 ## 7. 缓存
 
-合成结果按“provider + 文本 + 音色 + 参数 + 语言”缓存在 `paths.cache/tts/`。改参考音频、权重/LoRA、caption、
-`tts.irodori` 参数、语速或文本都会生成新缓存；想强制重来直接删 `cache/tts/`。两个 provider 的缓存互不覆盖。
+合成结果按 key 缓存在磁盘 `paths.cache/tts/` 下，缓存键为 SHA-256 摘要，两个 provider 的键空间不同、绝不互相覆盖：
+
+- **GPT-SoVITS**：key 包含 provider 标识、朗读文本 `text`、解析后的音色标识 `voice.key`、目标语言 `textLang`（这里是计算出的目标语言 `to`）、`promptLang`，以及 GSV 全局采样相关参数。改参考音频、权重、`promptText`、语速、采样参数或台词文本都会生成新 key。
+- **Irodori**：key 包含 `provider: "irodori"`、规范化后的朗读文本 `normalizedText`、`voice.key`（解析后的参考音频/LoRA/参数标识）以及整个 `irodori` 配置对象（含 `cfgScale*`、`numSteps`、`seed`、`timbreLockMode` 相关结果、`responseFormat` 等）。修改 `tts.irodori` 参数、`caption`、`loraAdapter`、参考音频或正文规范化规则都会生成新 key。
+
+想强制清空重算，直接删除 `cache/tts/`（或自定义 `paths.cache` 下的 `tts` 子目录）即可。非 `wav` 的 Irodori `responseFormat` 在缓存前已用 ffmpeg 转成 48 kHz WAV。
 
 ## 8. 常见问题
 
 | 现象 | 原因与处理 |
 | --- | --- |
-| `TTS connection failed` | `tts.baseUrl` 不对，或 TTS 服务没启动；先 `curl <baseUrl>/` |
-| `no reference audio for …` | 该角色没有参考音频，也没有 `defaultVoice`；运行 `npm run tts:check` 看缺谁 |
-| `TTS HTTP 400` 且提到参考音频 | 服务端找不到参考音频；这是服务端路径，不是本机路径 |
-| 全部台词静音 | `tts.enabled` 是否为 true、`voicesFile` 是否存在、`tts.baseUrl` 是否可达 |
-| 所有角色同一个声音 | 角色名/别名没匹配上，落到了 `defaultVoice`；看 `tts.fallbackSpeakers` |
-| 中文台词念得很怪 | `tts.textLang` 应与音色语言一致（如 `ja`），并确认 `translateForTts` 生效 |
-| 某个角色换了音色 | 检查 `voices.yaml` 里是否有同名或别名冲突；`npm run check` 会报共享别名 |
-| 切换权重后很慢 | 配了 `gptWeightsPath`/`sovitsWeightsPath` 时会串行；不配权重可并发 |
-| `Irodori reads Japanese only` / 大量 `nonJapaneseLines` | 这一句没有日文。确认 `llm.translateForTts` 没有被关掉，或把台词写成日文 |
-| Irodori 请求 404 | `tts.baseUrl` 带了 `/v1`，或填成了 GPT-SoVITS 的 9880 端口；Irodori 填服务根地址 |
-| Irodori 音色不像角色 | 检查 `loraAdapter` 是否指向服务端存在的目录；`caption` 要用日语描述语气 |
-| Irodori 换情绪后音色变了 | 情绪条目里写了 `loraAdapter` 且指向别的 adapter；删掉该字段即可沿用角色默认 |
+| `.env` 里改了 TTS 配置但裸机运行没反应 | 裸机 `npm start` / `tts:check` / `check` 不读 `.env`。改用 `node --env-file=.env ...` 或 shell 导出 `.env`；并注意 `tts.voicesFile` 和 `llm.translateForTts` 的 YAML 路径（前者无 env，后者 env 名是 `OURNOTES_LLM_TRANSLATE`） |
+| `TTS connection failed` | `tts.baseUrl` 不对，或 TTS 服务没启动；先 `curl <baseUrl>/` 确认可达。若 `baseUrl` 是局域网/回环地址，确认 `security.allowPrivateServiceEndpoints: true` |
+| 内网地址报 `private` / 不允许私有地址（`tts.baseUrl` 报 error） | 代码默认 `security.allowPrivateServiceEndpoints: false`，且默认 `baseUrl` 就是 `127.0.0.1`；在 `config.yaml` 设 `security.allowPrivateServiceEndpoints: true` |
+| TTS 返回 401 / 403，或服务端要求鉴权但宿主没发 key | `tts.apiKeyEnv` 默认是 `""`（不发 key），只设 `OURNOTES_TTS_API_KEY` 环境变量不够。必须设 `tts.apiKeyEnv: OURNOTES_TTS_API_KEY`（或 `OURNOTES_TTS_API_KEY_ENV=OURNOTES_TTS_API_KEY`）并提供对应的密钥环境变量值 |
+| `tts:check` 只列音色也失败退出 1 | 需要先满足 `tts.enabled: true` 和 `tts.baseUrl` 非空（即使不发合成请求也是这两个前置检查）。无 TTS 部署可临时在 `config.yaml` 设 `tts.enabled: true` 检查完再关，或只跑 `npm run check` |
+| `no reference audio for …` / 大量 `silentLines`（有 `silentSpeakers`） | 角色解析后没有参考音频（只配了 `loraAdapter` **不算**有参考音频），且 `defaultVoice.refAudioPath` 也为空。运行 `npm run tts:check`（满足上述前提）看哪些角色缺参考。若只配了 LoRA 想省事，仍需给一条该角色的干净参考 `refAudioPath` |
+| `TTS HTTP 400` 且提到参考音频 / `No such file or directory` | 服务端进程找不到参考音频或 LoRA 目录——这些必须是 **TTS 服务端视角的路径**（Docker 卷挂载路径、远端 Linux 路径），不是宿主本机 Windows 路径 |
+| 全部台词静音 | 依次查：`tts.enabled` 是否为 `true`（`.env.example` 默认 false）、`tts.voicesFile` 是否存在（相对仓库根解析）、`tts.baseUrl` 是否可达、`allowPrivateServiceEndpoints` 是否允许内网、以及 `tts` 结果报告里的 `silentSpeakers` / `failedSpeakers` / `nonJapaneseSpeakers` |
+| 所有角色同一个声音 | 角色名/别名没匹配上，落到了 `defaultVoice`；看结果报告的 `tts.fallbackSpeakers`，给角色补 `aliases`（并检查是否有同名冲突或别名过短被别的角色抢走） |
+| 某个角色换了音色 / 跟别人串了 | 检查 `voices.yaml` 里是否有同名或别名冲突（`npm run check` 会报共享别名 warning）；检查 `voices` 里 `aliases` 是否含单字符/短子串被包含匹配误中；若怀疑人设别名污染已影响，确认升级到了含 `explicitAliases` 门控的版本 |
+| 切换权重后很慢 | 配了 `gptWeightsPath` / `sovitsWeightsPath` 时 GPT-SoVITS 强制串行切权重（并发降为 1）；不需要分权重模型时去掉这两个字段即可恢复 `tts.concurrency` 并发 |
+| Irodori 请求 404 | 九成是 `tts.baseUrl` 多带了 `/v1`（变成 `/v1/v1/audio/speech`），或端口填成了 GSV 的 9880；Irodori 只填服务根地址 |
+| Irodori 音色不像角色 | 检查 `loraAdapter` 是否指向 Irodori 服务端真实存在的目录；`caption` 用日语写语气/表演描述，不要写“女声/低音/少女”等会被剥离的身份音色词；确认参考音频清晰且本人 |
+| Irodori 的 caption 里“少女/女声/低い声”等词没了 | **刻意设计**：`sanitizeIrodoriCaption` 会剥离身份/年龄/性别/基础音色词，防止与参考音频/LoRA 冲突。把表演描述写成语气、情绪、语速、场景状态（如 `少しためらいながら、優しく話している。`） |
+| Irodori 换情绪后音色变了 | 按概率查两处：1）情绪条目里写了不同的 `loraAdapter`（`timbreLockMode: normal` **不会**锁住 LoRA，只锁参考音频）；2）该行是 `specialScene: true` 或 `timbreLockMode: off` 导致解锁了情绪条目的 `refAudioPath`/`refAudioPaths` |
+| Irodori 普通句配了情绪参考音频但没生效 | 默认 `timbreLockMode: normal` 在非 `specialScene` 句锁定基础参考音频，情绪 `refAudioPath`/`refAudioPaths` 被忽略（只应用 caption/speed 等）。这是设计行为；要解锁可设 `timbreLockMode: off` 或把该句标为 `specialScene: true`（受 15% / 1 句配额限制） |
+| `speed` 设了 `1.2` 或 `0.8`，实际听起来变化没那么大 / 参数里变成 `1.08` 或 `0.92` | Irodori 常态语速夹紧在 `0.92 ~ 1.08`（`specialScene` 才放宽到 `0.85 ~ 1.18`）。只有 `timbreLockMode: "off"` 且非 `specialScene` 且该行没有写 `ttsSpeed` 时才不夹紧（行级 `ttsSpeed` 在 `normal` 范围外总会先被夹） |
+| `speakerKvScale: 0` 想让服务端收到 0 关闭某功能，结果没传 | 代码对 `speaker_kv_scale` 的条件是 `kvScale > 0` 才发送——设为 `0` 的行为是**省略该请求字段、使用服务端默认值**。这是代码当前行为，文档按此说明 |
+| `ttsCaption` 配置/文档说的过滤没挡住中文，或 `caption` 里出现中文“语速略紧地”等短语 | 已知下游缺口：`ttsText.js` 的 `alignScriptTtsEmotionsAndCaptions` 在 hygiene 阶段会把部分它认为情绪冲突的 caption（含合法日文）改写成内置中文短语且不做假名检查（见上文专节）。另外如果你是在 `voices.yaml` 手写的 `caption`，它本来就不走假名过滤 |
+| `warnings` 里看到 `nonJapaneseTtsCaption` | AI 写的 `ttsCaption` 含汉字但假名区间 `[ぁ-んァ-ヶ]` 字符为 0，在配音导演应用时被丢弃。改让 AI 用带假名的日语写 `ttsCaption`（注意只写 `ー`、`・`、半角片假名或 `ゔ` 不算该区间内的假名）；手写固定 `caption` 放 `voices.yaml` 则不受此过滤限制 |
+| `Irodori reads Japanese only` / 大量 `nonJapaneseLines` | 行未通过日文判定。确认 `llm.translateForTts` 没关（YAML 在 `llm` 节下，不要写成 `tts.translateForTts`），检查翻译是否失败返回了纯拉丁/纯英文句，或把该行的 `text`/`ttsText` 写成日文 |
+| 中文翻译失败句反而被 Irodori 念成怪音、没算 `nonJapaneseLines` | 已知代码缺陷：`translateLines` 失败返回原文后 `synthesizeStory` 仍把 `translated` 置 `true`，纯汉字无假名中文句会漏过预检发给 Irodori。排查宿主日志里 `tts-translate` 的 warning，修复网关/模型可用性 |
+| 中文台词念得很怪（GPT-SoVITS） | `tts.textLang` 应与音色模型实际语言一致（如日语音色设 `ja`），并确认 `llm.translateForTts` 没被关成 `false`（`textLang: ja` + `translateForTts: false` 会把中文原文标 `ja` 直接硬读） |
+| 导出成片里 BGM 在人声/音效时变轻、音量起伏大 | 前半句属预期：事件混音有始终开启的 CRI BGM ducking（Voice 压到 0.65、SE 压到 0.80，0.5s 释放）和 `-1 dBFS` 软限幅。若 BGM 整体比预期小很多且脚本里写了 `bgmVolume` 字段，注意已知代码问题：`SoundVolume` 记录的 `volume` 事件值本身已乘过 `0.7`，混音器又乘了一次 `bgm.volume`（0.7），会把 BGM 叠乘成偏小的值（可用 `bgm.volume` 配置微调补偿，根本修复需改代码） |
 
-## 9. 从 AstrBot 迁移
+## 9. 从外部 GPT-SoVITS 配置迁移参考数据
 
-运行时不再读 AstrBot 文件；一次性把字段抄成自己的格式：
+运行时只读取宿主自己的 `tts.defaultVoice` 和 `tts.voices` / `tts.voicesFile`（结构 `{ defaultVoice, voices }`），不读取也不依赖任何外部机器人运行时文件。下面这张表仅作为**一次性把数据手工抄进 `voices.yaml`** 时的字段对照参考（左列包含旧 AstrBot GPT-SoVITS 插件 `persona_storage` 等历史命名）：
 
-| AstrBot 字段 | 本项目字段 |
+| 外部参考配置字段（含旧 AstrBot 命名） | 本宿主字段 |
 | --- | --- |
-| `persona_storage[].persona_id` | `voices[].name` |
+| `persona_storage[].persona_id` | `voices[].name`（或 `characterName`） |
 | `persona_storage[].ref_audio_path` | `voices[].refAudioPath` |
 | `persona_storage[].prompt_text` | `voices[].promptText` |
 | `persona_storage[].prompt_lang` | `voices[].promptLang` |
-| `persona_storage[].gpt_path` | `voices[].gptWeightsPath` |
-| `persona_storage[].sovits_path` | `voices[].sovitsWeightsPath` |
-| `persona_storage[].speed_factor` | `voices[].speedFactor` |
-| `persona_storage[].fragment_interval` | `voices[].fragmentInterval` |
-| `emotion_storage[]`（按 `persona_id` + `emotion`） | `voices[].emotions[]` 的 `label` / `refAudioPath` / `promptText` / `promptLang` |
-| `default_params.ref_audio_path` / `prompt_text` | `defaultVoice.refAudioPath` / `promptText` |
+| `persona_storage[].gpt_path` | `voices[].gptWeightsPath`（仅角色级，情绪级不支持） |
+| `persona_storage[].sovits_path` | `voices[].sovitsWeightsPath`（仅角色级） |
+| `persona_storage[].speed_factor` | `voices[].speedFactor`（若同时也用了 Irodori，留意 `speedFactor` 在 `speed` 缺省时也会喂给 Irodori） |
+| `persona_storage[].fragment_interval` | `voices[].fragmentInterval`（仅 GSV） |
+| `emotion_storage[]`（按 `persona_id` + `emotion`） | `voices[].emotions[]` 的 `label`（或 `emotion`）/ `refAudioPath` / `promptText` / `promptLang`（Irodori 下若写 `refAudioPath` 请留意默认 `timbreLockMode: normal` 普通句锁基础参考音） |
+| `default_params.ref_audio_path` / `prompt_text` | `defaultVoice.refAudioPath` / `defaultVoice.promptText`（注意 `defaultVoice` 只收 `refAudioPath`/`promptText`/`promptLang` 三键） |
 
-AstrBot 的 `client.base_url` 不迁移：本项目用 `tts.baseUrl`，并受 `security.allowPrivateServiceEndpoints` 控制。
+外部参考配置里的 `client.base_url` 不属于音色表字段：本宿主用 `tts.baseUrl`（写在 `config.yaml` 的 `tts` 节下），并受 `security.allowPrivateServiceEndpoints` 和 `tts.apiKeyEnv` 约束。
