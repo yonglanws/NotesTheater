@@ -1,7 +1,7 @@
 // Entry point: node host/main.js
 // Loads config.yaml, prepares the site catalog, the LLM and TTS clients, the queue and the HTTP API.
 import path from "node:path";
-import { loadConfig, ensureDirs, publicConfig, validateConfigHints, ROOT } from "./config.js";
+import { loadConfig, loadDotEnv, ensureDirs, publicConfig, validateConfigHints, ROOT } from "./config.js";
 import { runDoctor } from "./doctor.js";
 import { Logger } from "./util/logger.js";
 import { StoryCatalog } from "./story/catalog.js";
@@ -17,6 +17,7 @@ import { ApiServer } from "./api/server.js";
 import { findBrowser } from "../scripts/lib/story-author/chrome.js";
 
 const main = async () => {
+  loadDotEnv();
   const args = process.argv.slice(2);
   const checking = args.includes("--check");
   const quiet = { debug() {}, info() {}, warn() {}, error() {} };

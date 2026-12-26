@@ -190,7 +190,7 @@ npm run host:ai-site-story -- --site resources/site --base stories/10610.json --
   --prompt "ライブのあと、灯と愛音と爽世が次の演奏について話す" --adv 90002 --minutes 2
 ```
 
-输出会打印新剧情 manifest、生成的脚本 JSON 路径和行数；之后用 `render-story` 渲染。它能写的演出与 HTTP 队列相同，支持跨乐队选角、按乐队统一服装、以及完整的 `ournotes.story-script/1` 字段。该工具默认 `tts: true`（`--minutes` 默认 3、`--lines` 默认 60），没有 TTS 服务时加 `--no-tts`；`--script <path>` 可在已有导演脚本上只做 TTS + 云端物化 + 编译（不加 `--no-tts` 仍会尝试合成）。裸机密钥写在 `.env` 时请用 `node --env-file=.env host/tools/ai-site-story.mjs ...` 或在 shell 导出 `.env` 后再运行。
+输出会打印新剧情 manifest、生成的脚本 JSON 路径和行数；之后用 `render-story` 渲染。它能写的演出与 HTTP 队列相同，支持跨乐队选角、按乐队统一服装、以及完整的 `ournotes.story-script/1` 字段。该工具默认 `tts: true`（`--minutes` 默认 3、`--lines` 默认 60），没有 TTS 服务时加 `--no-tts`；`--script <path>` 可在已有导演脚本上只做 TTS + 云端物化 + 编译（不加 `--no-tts` 仍会尝试合成）。工具在 `loadConfig` 前会自动读取 `<仓库根>/.env`（OS 环境变量优先），裸机密钥直接写进 `.env` 即可生效。
 
 > 资源版权归 Bushiroad / Craft Egg / Ishimori 所有；下载与云端拉取脚本只用于本地、非商业的渲染测试。Live2D Cubism Core
 > 与 MotionSync Core 受 Live2D 自己的许可约束；仓库不重新分发它们。
@@ -204,23 +204,21 @@ npm install                       # 根目录一次安装；host 是 npm workspa
 npm run init-config               # 交互式生成 config.yaml 与 .env（也可手动 cp config.example.yaml config.yaml）
 npm run build:rust                # 可选加速：构建原生 Rust NAPI/CLI 导出引擎（导出缺省回退 JS/FFmpeg；但 test:host 必需）
 
-# 注意：裸机 npm scripts 不会自动加载 .env（只有 Docker Compose 自动读 .env）！
-# 方式 A：用 Node 22+ 原生 --env-file 显式读取（跨平台，含 Windows PowerShell；要求 .env 存在）
-node --env-file=.env host/tools/check.mjs   # 配置、29 份内置人设、ffmpeg、Chrome、站点模式（cloud-auto / cloud-only）、音色
-node --env-file=.env host/main.js           # API: http://127.0.0.1:9881
+# 裸机宿主入口会自动加载 <仓库根>/.env（Node 22+ 内置 process.loadEnvFile，无需 dotenv；OS 环境变量优先，缺失则忽略）
+npm run check   # 配置、29 份内置人设、ffmpeg、Chrome、站点模式（cloud-auto / cloud-only）、音色
+npm start       # API: http://127.0.0.1:9881
 
-# 方式 B（Bash/Zsh）：先在当前 shell 导出 .env，再直接用 npm scripts
-# set -a; . ./.env; set +a
-# npm run check
-# npm start
+# 自定义 .env 路径用 OS 环境变量 OURNOTES_ENV_FILE 指定（相对路径按仓库根解析）：
+# OURNOTES_ENV_FILE=/path/to/.env npm start
+# 也可继续用 Node 原生 --env-file=.env 或 shell 导出（Bash: `set -a; . ./.env; set +a`）——OS 环境变量不会被 .env 覆盖
 ```
 
-Windows PowerShell 不加载 `.env` 文件时，可用 `$env:OURNOTES_LLM_API_KEY="..."` 等直接设置环境变量后运行 `npm start`。`npm run check` 会一次列出所有配置问题、拼写建议与组合预设提示；当 `paths.site` 与 `paths.siteFormat` 均为空时显示 `cloud-auto`，设 `assets.cloudOnly: true`（`OURNOTES_ASSETS_CLOUD_ONLY=true`）时显示 `cloud-only`。配置校验错误（`issues.errors`，如未知类型/越界字段值）只记录 error 日志并被规范化/丢弃，**不会阻止 `npm start` 启动**，但 `npm run check` 会判失败；`unknown setting` 拼写提示属于 warning。TTS 音色很多时，把 `tts.voicesFile` 指向 `voices.yaml`（模板见 `voices.example.yaml`；相对路径相对**仓库根目录**解析），再用 `npm run tts:check`（需 `tts.enabled: true`）试音；完整说明见 [TTS 配置与试音](tts.md)。本地/内网的 LLM、RAG、GPT-SoVITS、Irodori 地址需 `security.allowPrivateServiceEndpoints: true`（代码默认 `false`，`init-config` 向导与 `config.example.yaml` 默认已开）。裸机若没跑配置向导、直接设 `OURNOTES_RENDER_GPU=true` 或 `OURNOTES_GPU_PROFILE` 时，非 Linux 平台 `OURNOTES_GPU_PROFILE` 不会自动打开 `render.gpu`，需显式设 `OURNOTES_RENDER_GPU=true`（Linux 下 `intel`/`nvidia` profile 才会自动补 Vulkan `chromeArgs`；AMD profile 只设编码器）。
+Windows PowerShell 下也可以直接用 `$env:OURNOTES_LLM_API_KEY="..."` 等 OS 环境变量（优先级高于 `.env`）。自动加载 `.env` 的裸机入口包括：`host/main.js`（`npm start` 与 `node host/main.js --check`）、`host/tools/check.mjs`、`host/tools/tts-check.mjs`、`host/tools/ai-site-story.mjs`、`host/tools/render-story.mjs`、`scripts/stories/ai-eval.mjs`（`npm run eval:stories`）与 `scripts/stories/official-bench.mjs --mode eval`；`loadConfig()` 函数本身不自动读 `.env`（单元测试与嵌入调用隔离），`fetch-story.mjs` 与纯编译工具 `site-story.mjs` 不走 `loadConfig`。`npm run check` 会一次列出所有配置问题、拼写建议与组合预设提示；当 `paths.site` 与 `paths.siteFormat` 均为空时显示 `cloud-auto`，设 `assets.cloudOnly: true`（`OURNOTES_ASSETS_CLOUD_ONLY=true`）时显示 `cloud-only`。配置校验错误（`issues.errors`，如未知类型/越界字段值）只记录 error 日志并被规范化/丢弃，**不会阻止 `npm start` 启动**，但 `npm run check` 会判失败；`unknown setting` 拼写提示属于 warning。TTS 音色很多时，把 `tts.voicesFile` 指向 `voices.yaml`（模板见 `voices.example.yaml`；相对路径相对**仓库根目录**解析），再用 `npm run tts:check`（需 `tts.enabled: true`）试音；完整说明见 [TTS 配置与试音](tts.md)。本地/内网的 LLM、RAG、GPT-SoVITS、Irodori 地址需 `security.allowPrivateServiceEndpoints: true`（代码默认 `false`，`init-config` 向导与 `config.example.yaml` 默认已开）。裸机若没跑配置向导、直接设 `OURNOTES_RENDER_GPU=true` 或 `OURNOTES_GPU_PROFILE` 时，非 Linux 平台 `OURNOTES_GPU_PROFILE` 不会自动打开 `render.gpu`，需显式设 `OURNOTES_RENDER_GPU=true`（Linux 下 `intel`/`nvidia` profile 才会自动补 Vulkan `chromeArgs`；AMD profile 只设编码器）。
 
 ### Easy Config 预设与 Docker 生产部署
 
 - **组合预设环境变量**：`OURNOTES_GPU_PROFILE`（`auto | intel | nvidia | amd | cpu`，别名 `OURNOTES_GPU_MODE`）与 `OURNOTES_MEMORY_PROFILE`（`standard | low`，4–8GB 内存/NAS 推荐 `low`），优先级低于细粒度 `OURNOTES_*` 环境变量、高于 `config.yaml`（仅在预设本身对应的判断未被更细粒度 env 覆盖时生效）。`MEMORY_PROFILE=low` 会设：`queue.concurrency=1`、`render.preset="standard"`（`1300x600`、`30fps`）、`video.width=1300`、`video.height=600`、`video.fps=30`、`llm.concurrency=1`、`tts.concurrency=1`（不修改 `NODE_OPTIONS`）。
-- **Node 堆与 glibc 内存**：只有 Docker 镜像默认设 `NODE_OPTIONS=--max-old-space-size=1536`（V8 old-space 1536 MB；`docker-compose.intel.yml` 也用 `${NODE_OPTIONS:---max-old-space-size=1536}` 插值，可在 `.env` 写 `NODE_OPTIONS=--max-old-space-size=2048` 覆盖）以及 `MALLOC_ARENA_MAX=2`、`MALLOC_MMAP_THRESHOLD_=131072`（128 KiB）。裸机 `npm start` 不设堆上限；V8 只在进程启动时读 `NODE_OPTIONS`，所以裸机必须在启动前从操作系统环境设置 `NODE_OPTIONS=--max-old-space-size=...`，写进 `.env` 后用 `--env-file` 加载对当次进程的 V8 堆上限不生效（需要堆参数时改用 `node --max-old-space-size=2048 --env-file=.env host/main.js`）。Docker base compose 设 `shm_size: 2gb`，Intel overlay 用 `ipc: host` 共享宿主 `/dev/shm`。
+- **Node 堆与 glibc 内存**：只有 Docker 镜像默认设 `NODE_OPTIONS=--max-old-space-size=1536`（V8 old-space 1536 MB；`docker-compose.intel.yml` 也用 `${NODE_OPTIONS:---max-old-space-size=1536}` 插值，可在 `.env` 写 `NODE_OPTIONS=--max-old-space-size=2048` 覆盖）以及 `MALLOC_ARENA_MAX=2`、`MALLOC_MMAP_THRESHOLD_=131072`（128 KiB）。裸机 `npm start` 不设堆上限；V8 只在进程启动时读 `NODE_OPTIONS`，所以裸机必须在启动前从操作系统环境设置 `NODE_OPTIONS=--max-old-space-size=...`，写进 `.env` 后无论是自动 `process.loadEnvFile` 还是 `--env-file` 加载都对当次进程的 V8 堆上限不生效（需要堆参数时改用 `node --max-old-space-size=2048 host/main.js` 或在 OS shell 先设 `NODE_OPTIONS`；glibc 的 `MALLOC_*` 同理）。Docker base compose 设 `shm_size: 2gb`，Intel overlay 用 `ipc: host` 共享宿主 `/dev/shm`。
 - **Docker 一键部署**：仓库提供多阶段 `Dockerfile`、`docker-compose.yml`、`docker-compose.intel.yml`、`docker-compose.nvidia.yml`、`docker/entrypoint.sh` 与 `.env.example`（已内置 Rust NAPI 导出引擎与 29 份 `personas/`，默认 `OURNOTES_ASSETS_CLOUD_ONLY=true` 纯环境变量启动，无需挂载 `config.yaml`）。Compose 服务名为 **`notes-theater`**，base 默认镜像名为 **`notes-theater:latest`**：
 
 ```sh
@@ -425,7 +423,7 @@ curl -sS -X POST http://127.0.0.1:9881/api/v1/script/check \
 - `llm` 启动 info 日志会原样打印 `llm.baseUrl`（未剥离 userinfo），**不要把用户名密码嵌进 URL**，请用 `apiKeyEnv`；
 - LLM 跨模型回退的 warn 日志包含上游错误体前 300 字符（`e.message`），上游网关若把敏感内容写进错误消息体，可能原样进入宿主 stdout 日志。
 
-另外再次提醒：**裸机进程不会自动读取 `.env`**（见[安装与启动](#安装与启动)），写进 `.env` 的 `OURNOTES_LLM_API_KEY` 必须用 `node --env-file=.env ...` 或 shell export 才会进入 `process.env`。
+密钥读取补充：写进 `<仓库根>/.env` 的 `OURNOTES_LLM_API_KEY` 会由上述裸机入口在 `loadConfig` 前自动加载进 `process.env`（见[安装与启动](#安装与启动)）；如果 OS 环境已经存在同名 `OURNOTES_LLM_API_KEY`，则以 OS 环境的值为准（`.env` 不覆盖）。
 
 ### LLM 路由与模型回退
 
@@ -672,7 +670,7 @@ chain = dedupeNonEmpty([
 
 ## 测试
 
-所有 `npm run` 测试命令都不自动加载 `.env`（裸机需要密钥时请先在 shell 导出 `.env`，或直接 `node --env-file=.env <脚本路径>`）。测试套件总览：
+所有 `npm run` **测试**命令（`test` / `test:host` / `test:stories` / `test:rust`）都不自动加载 `.env`（测试直接调 `loadConfig` 或注入夹具配置，避免读到开发者本机真实密钥；裸机跑需要密钥的测试时请先在 shell 导出）。测试套件总览：
 
 ```sh
 npm test                     # 引擎/剧情/Live2D/导演脚本/story-author 单元测试（node --test tests/unit/*.test.mjs）
@@ -774,13 +772,11 @@ npm run baseline:stories
 
 ```sh
 # 必需：本地站点格式目录（paths.siteFormat）+ LLM 配置；报告必须写到仓库外（默认 <repo>/../ournotes-ai-lab）。
-# 注意脚本不读 .env：先把 .env 在 shell 导出，或者用 node --env-file=.env scripts/stories/ai-eval.mjs 直接运行。
+# ai-eval.mjs（npm run eval:stories）会先自动读 <仓库根>/.env（或 OURNOTES_ENV_FILE 指定的文件），再读配置。
 OURNOTES_CONFIG=/path/to/repo/config.yaml \
 OURNOTES_SITE_FORMAT=/path/to/repo/resources/site \
 OURNOTES_AI_LAB=/path/to/outside-lab \
 npm run eval:stories -- --run phase1 --pipeline staged --temperature 0.8
-# 或者（Windows PowerShell 也可）：先设好环境变量后
-# node --env-file=.env scripts/stories/ai-eval.mjs --run phase1 --pipeline staged
 ```
 
 - **`OURNOTES_AI_LAB` 必须在仓库根目录之外**：`assertLabOutsideRepository` 检查若解析后的目录落在仓库 `ROOT` 内会直接抛错（`OURNOTES_AI_LAB must be outside the repository`）；未设置或设为空串时默认使用 `<repo>/../ournotes-ai-lab`。
@@ -789,7 +785,7 @@ npm run eval:stories -- --run phase1 --pipeline staged --temperature 0.8
   - `--prompts all|1,2,...`：选择固定场景（1 起始，范围 1~8）；`--runs N`：整数 `1..10`（默认 `1`），将每个选中场景重复 N 次，标签追加 `-runN`。
   - `--pipeline staged|single`：**只接受 `staged` 或 `single`**（传 `hybrid`/`agent` 会抛 `--pipeline must be staged or single`），默认 `staged`。
   - `--temperature <0..2>`：默认 `0.8`；`--target <分钟>`：范围 `0.5..10` 分钟，默认 `2`。
-- 配置文件取 `OURNOTES_CONFIG`（默认 `<repo>/config.yaml`），`OURNOTES_SITE_FORMAT` 环境变量写入 `paths.siteFormat`（支持绝对路径，可在 worktree 中读取主仓库的 `resources/site`）。固定的评测参数还有：`repairRounds: 2`、`retries: 2`、`directorPlan: false`、`translateForTts: false`、`maxTokens: 16384`、`timeoutMs: 180000`、`maxOnStage: 2`；`maxLines` 取 `min(操作者配置 maxLines || 36, 36)`。`config.llm.jsonMode = "auto"` 也会写入并计入 provenance 摘要——**但当前 `LLMClient` 根本不读取 `jsonMode`**（写进 `config.yaml` 反会报 unknown setting），所以它不改变实际 HTTP 请求行为，只影响摘要。`llm.model`、`llm.baseUrl` 和 `llm.apiKeyEnv` 仍来自操作者配置；密钥只从环境变量读取，经脱敏后日志与报告都不出现密钥。
+- 配置文件取 `OURNOTES_CONFIG`（别名 `OURNOTES_CONFIG_PATH`，默认 `<repo>/config.yaml`），`OURNOTES_SITE_FORMAT` 环境变量写入 `paths.siteFormat`（支持绝对路径，可在 worktree 中读取主仓库的 `resources/site`）。固定的评测参数还有：`repairRounds: 2`、`retries: 2`、`directorPlan: false`、`translateForTts: false`、`maxTokens: 16384`、`timeoutMs: 180000`、`maxOnStage: 2`；`maxLines` 取 `min(操作者配置 maxLines || 36, 36)`。`config.llm.jsonMode = "auto"` 也会写入并计入 provenance 摘要——**但当前 `LLMClient` 根本不读取 `jsonMode`**（写进 `config.yaml` 反会报 unknown setting），所以它不改变实际 HTTP 请求行为，只影响摘要。`llm.model`、`llm.baseUrl` 和 `llm.apiKeyEnv` 仍来自操作者配置；密钥只从环境变量读取，经脱敏后日志与报告都不出现密钥。
 - 评估器每场只调用一次 `StoryWriter`、在内存中 `compileScript` + `auditCompiledStory`（不落盘编译 `episode.json`，不调用 TTS，不写站点文件）。单场超时、JSON 失败、编译失败或命令审计失败只记录该场并继续其余场景。
 - **截断重试的真实层数**：传输层 `LLMClient._chatWithModel` 对所有 `finish_reason=length` 都会按 `retries`（本脚本固定 `2`）做单模型重试并每次放大 `maxTokens`（耗尽后还有跨模型回退，若有配置）。此外 **staged 管线内部**的 `ask` 包装器在捕获到截断错误后还会额外以 `<label>-retry` 标签整体重试一次（`llm.json` 内部又会走一轮传输层重试）；`single` 管线没有这个 `ask` 额外重试层，但仍有上述传输层重试与 checker 修复轮。
 - 失败记录与 `dialogueShort`：staged 与 single 的失败记录都保留 `raw`、`stages`、`usage`、`warnings` 和 `latencyMs`（single 的 `StoryWriterError.partial` 由同一记录路径写出）。**staged 管线**的台词补写以目标字数（2 分钟基线提示目标约 480 字）为提示目标最多补写两次；两轮后仍短于目标、但有候选稿达到固定下限 `FIXED_MIN_LINES = 28` 句且 `FIXED_MIN_CHARS = 300` 字时，选字数/句数最高的候选按“短场”接受并写入 `{ code: "dialogueShort", ... }` stageWarning；没有任何候选达到 `28 句 / 300 字` 时抛 `StoryWriterError`（该场记为失败）。分镜经修复仍不可用、退回「默认走位 + 无动作演出」时也按失败场记录（该场没有可验收的演出）。成功场数与失败列表分开写入。
@@ -848,7 +844,7 @@ OURNOTES_EVAL_REPORT=/path/to/ournotes-ai-lab/runs/phase1/report.json npm run te
 
 ### 多团极简提示词还原基准（`official-bench.mjs`，无 npm 别名）
 
-`scripts/stories/official-bench.mjs` 用于 15 部精选官方剧情的极简提示词还原与逐帧对照评测，直接用 `node` 运行（不自动读 `.env`）。**必须按下面的顺序先准备语料**，不能只跑 `--mode eval`：
+`scripts/stories/official-bench.mjs` 用于 15 部精选官方剧情的极简提示词还原与逐帧对照评测，直接用 `node` 运行（`--mode eval` 会自动读 `<仓库根>/.env`，OS 环境变量优先）。**必须按下面的顺序先准备语料**，不能只跑 `--mode eval`：
 
 ```sh
 # 1) 首次准备 15 部精选官方基准语料（下载到 cache/official-bench/site 与 cache/official-bench/corpus；加 --force 强制重下）
@@ -858,7 +854,7 @@ node scripts/stories/bench-corpus.mjs
 node scripts/stories/official-bench.mjs --mode baseline
 
 # 3) 提示词还原评测（--mode eval 必须提供 --run；--render 会对每个渲染结果自动运行 frame-audit）
-node --env-file=.env scripts/stories/official-bench.mjs --mode eval --run quick-eval --pipeline hybrid --render --render-limit 2
+node scripts/stories/official-bench.mjs --mode eval --run quick-eval --pipeline hybrid --render --render-limit 2
 ```
 
 已知工具链陷阱（代码未改，照抄旧示例必踩）：
@@ -929,7 +925,7 @@ npm run audit:frames -- \
   --out output/audit-frames --require-camera
 ```
 
-注意第 5 步 `render-story.mjs` 的 config 加载固定读仓库根 `config.yaml`（若用 `.env` 提供 `OURNOTES_*` 覆盖，请在前面加 `node --env-file=.env host/tools/render-story.mjs ...` 或先 shell 导出）。若在脚本里用代码调 `buildSiteStory` 直接编译而不写站点，它返回对象的 `episode` 直接就是 `{ commands: [...], ... }`，`manifest` 也含 `requires` 与 `story`，把它们分别 `fs.writeFileSync` 成 JSON 文件也可以喂给两个审计工具。
+注意第 5 步 `render-story.mjs` 的 config 文件固定读仓库根 `config.yaml`（会自动读 `<仓库根>/.env` 提供 `OURNOTES_*` 环境变量覆盖，OS 环境变量优先）。若在脚本里用代码调 `buildSiteStory` 直接编译而不写站点，它返回对象的 `episode` 直接就是 `{ commands: [...], ... }`，`manifest` 也含 `requires` 与 `story`，把它们分别 `fs.writeFileSync` 成 JSON 文件也可以喂给两个审计工具。
 
 ### 抽帧画面审计（`npm run audit:frames`）
 
@@ -968,7 +964,7 @@ node --test host/tests/e2e-director.test.mjs
 | 现象 | 检查 |
 | --- | --- |
 | `/generate` 或 `/render` 返回 503，但响应 `code` 是 `"internal_error"`、`details.code` 是 `"site_missing"` | 已知 `HttpError` 包装导致顶层 `code` 落到 5xx 默认 `"internal_error"`（见[部署与安全](#部署与安全)）。真实原因多为 `paths.site` / `paths.siteFormat` 均未配置且启动时 `cloud-site` 初始化失败（检查外网访问 `storage.bdon.moe` 或本地 `cache/cloud-site`）；只想要剧本可先调 `/api/v1/script/generate` 或确认站点就绪 |
-| 改了 `.env` 但裸机启动完全没生效（LLM/TTS 密钥或开关没变化） | **裸机 `npm start` / `npm run check` / `npm run tts:check` / `npm run eval:stories` 都不读 `.env`**！只有 Docker Compose 自动读。请改用 `node --env-file=.env host/main.js`（其他入口同理）或 Bash `set -a; . ./.env; set +a` 导出后运行；Windows PowerShell 用 `$env:...` 设置。`NODE_OPTIONS` 裸机也必须在启动前在 OS 环境预设或用 `node --max-old-space-size=...` 直接传 |
+| 改了 `.env` 但裸机启动没生效（LLM/TTS 密钥或开关没变化） | 先确认改的是 `<仓库根>/.env`（或 `OURNOTES_ENV_FILE` 指向的文件）且文件名为 `.env` 而非 `.env.example`；再查同名变量是否已在 OS 环境 / shell export / Windows `$env:` 中设置（**OS 环境变量优先，`.env` 不覆盖**），或修改的是没有 env 映射的 YAML-only 字段（如 `llm.fallbackModels`、`tts.voicesFile`）。`NODE_OPTIONS` / `MALLOC_*` 必须在启动前在 OS 环境预设或用 `node --max-old-space-size=...` 直接传（写 `.env` 对已启动进程无效） |
 | Docker 里设置了 `OURNOTES_*` 但 `fallbackModels` / `stageModels` / `modelExtraBody` / `tts.voicesFile` 没生效 | 这 4 个字段**没有环境变量映射**，必须写进挂载到容器 `/app/config.yaml` 的 `config.yaml`（并取消 compose 中对应挂载行注释）。`npm run check` 能验证配置已读到 |
 | `config.yaml` 里有写错的键但 `npm start` 照样起来了 | `loadConfig` 的 `issues.errors` 不会阻止宿主启动（非法值被丢弃/规范化回默认），`npm run check` 才会因此报失败。请运行 `npm run check` 看 error 与拼写建议（`unknown setting` 只是 warning） |
 | 内网 `tts.baseUrl` / `llm.baseUrl` 报私有地址被拒或配置 error | 代码默认 `security.allowPrivateServiceEndpoints: false`，且默认 `tts.baseUrl: http://127.0.0.1:9880` 也会触发这条校验；运维本地/内网服务端点请显式设 `security.allowPrivateServiceEndpoints: true`（或在 `.env` 设 `OURNOTES_ALLOW_PRIVATE_SERVICE_ENDPOINTS=true` 并确保进程读到了它） |
@@ -976,7 +972,7 @@ node --test host/tests/e2e-director.test.mjs
 | 页面报 WebGL2 不可用或 `GL_INVALID_OPERATION` 相关黑帧警告 | 先确认 Chrome 支持 SwiftShader / 硬件 GL；Linux 开 `render.gpu: true` 时确认 `render.chromeArgs` 含对应 Vulkan ANGLE 参数。GPU YUV 转换只在 `width % 4 === 0 && height % 2 === 0` 时启用；若共享上下文遇到非标准 framebuffer 格式，代码已按 `ctxAttrs.alpha === false` 自动改用 `RGB8` 源纹理避免 `1282` 错误，仍黑帧时看控制台是否有非 `NO_ERROR` warn 并尝试关闭 `render.gpu` 排查 |
 | 渲染很慢 | 软渲染（SwiftShader）本身慢；可降低 `video.width/height`、开 `render.gpu`（确认 WebGL renderer 不是 SwiftShader）、检查 `captureMode: auto` 探测是否因 5 帧超 250ms 落到原始帧管道（看页面 warn 日志）、确认 `video.watermark` 为空（非空会强制走 JPEG 慢路径） |
 | 中途连接断开，输出目录没有 MP4 但残留 `.partial.*` 或旧文件 | Rust `PipeSession` 正常只保留成功原子改名后的 MP4，断连/abort 会删除 `.partial`；若仍有 `.partial` 残留，检查是否走了非 Rust 的 ffmpeg 外部封装或进程被 `SIGKILL` 硬杀（硬杀无法执行清理钩子） |
-| 视频没有声音 | `tts.enabled`（`.env.example` 模板默认 `false`！）、`tts.provider`、`tts.voices`/`tts.defaultVoice`/`tts.voicesFile` 是否配置（只给 `loraAdapter` **没有参考音频不算有音色参考**，会静音！）、`tts.baseUrl` 是否可达、`security.allowPrivateServiceEndpoints` 是否允许内网地址；用 `node --env-file=.env host/tools/tts-check.mjs -- --synthesize` 试音（需 `tts.enabled: true`）。BGM 没有声音先查 `bgm.enabled` 与底本/云端是否有 `sound_bgm*` cue |
+| 视频没有声音 | `tts.enabled`（`.env.example` 模板默认 `false`！）、`tts.provider`、`tts.voices`/`tts.defaultVoice`/`tts.voicesFile` 是否配置（只给 `loraAdapter` **没有参考音频不算有音色参考**，会静音！）、`tts.baseUrl` 是否可达、`security.allowPrivateServiceEndpoints` 是否允许内网地址；用 `npm run tts:check -- --synthesize` 试音（自动读 `.env`，需 `tts.enabled: true`）。BGM 没有声音先查 `bgm.enabled` 与底本/云端是否有 `sound_bgm*` cue |
 | 部分台词静音 | 看 **API 结果 `tts` 报告对象里的字段**（`tts.silentSpeakers` / `tts.failedSpeakers` / `tts.nonJapaneseSpeakers`——注意它们是响应/`story.json` 里的结果报告字段，**不是 `config.yaml` 键**）：`silentLines` 多为缺参考音频（`refAudioPath`/`refAudioPaths`/`defaultVoice.refAudioPath` 都没有），`failedLines` 为重试耗尽失败，`nonJapaneseLines` 为 Irodori 非日文行跳过。`tts.required: false` 时这些不会写进顶层 `warnings` |
 | Irodori 下部分台词没读原句而是发出「ふぅ／あっ」等语气声 | 若原句是纯省略号/标点（如 `……`），`normalizeIrodoriSpeechText` 会按 caption/emotion 把它转成拟声提示（这是刻意行为）。若不想要这种处理，在 `text`/`ttsText` 写实际日文台词 |
 | Irodori 下部分台词没有声音且计入 `nonJapaneseLines` | 看 `tts` 结果报告的 `nonJapaneseLines` / `nonJapaneseSpeakers`：这些行不满足日文判定（无假名且未满足日文剧本/已翻译/`ttsText` 条件），检查 `llm.translateForTts` 是否被关（或请求/配置中写成不存在的 `tts.translateForTts`——正确键在 `llm` 下）。注意反过来，翻译失败时 `translated` 仍被置 `true`，无假名纯汉字中文句也可能被误送 Irodori 读成怪音（已知代码缺陷） |

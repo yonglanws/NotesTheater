@@ -573,7 +573,7 @@ llm:
 - **全量云端中文语义目录与筛选**：`host/story/cloud-catalog.json` + `host/story/site-resources.yaml`（由 `node host/tools/build-cloud-catalog.mjs` 离线构建）提供 **343** 张舞台（含室内/室外/时段标签，过滤 `adv_bkg_stage_000217`/`000218`/`000333` 标题黑屏）、**91** 首 BGM、**345** 条 SE、**209 TW + 58 JP = 267** 套 Live2D 模型及 **53** 遮罩 / **14** 后期滤镜 / **10** 粒子特效 / **349** CG / **6** 转场规则的 donor 索引（6 个转场 donor 是 `adv_transition_0001`~`0006`，但**注意 `fadeRule` 语法只收 `0001`~`0005`**，`0006` 只在目录/资源池里存在而不能直接当 `fadeRule` 值）。`host/ai/catalogSelection.js` 用 CJK 二字切片与语义/情绪/乐队打分做分类精选，`readSiteCatalog()` 默认 `castOnly = false` 接收全部合法云端资源 ID。
 - **站点格式**（`ournotes.story-manifest/2`，bdon.moe 剧情播放器格式）：`siteEngine: true`，运行时从 `/site-engine/` 加载 npm 别名包 `ournotes-player-site`（`npm:ournotes-player@0.1.8`）里的 `StorySession` 渲染。
   - `host/tools/site-story.mjs` 用本地 `scripts/lib/story-author` 编译器和 `site-story` 打包逻辑把脚本编译成 `episode` 与 `storyIndex`：以内容寻址 gzip 形式写入站点 `assets/<sha>.json.gz`，把未压缩的剧情 manifest 写到 `stories/<adv>.json`（含 `files["episode.json"]`、`requires.commands` 与 `story.commands`），并更新 `stories.json`；同时把字体切换为 browser-font 模式，让新台词不会因字体图集缺字变方块。`site-story.mjs` 本身不用 `ournotes-player-site/story` 加载剧集，加载发生在渲染时（`render-story` 或 HTTP 渲染页）。
-  - `host/tools/ai-site-story.mjs` 进一步把站点目录交给 AI 写作器：生成导演脚本，默认 `tts: true` 用内置 TTS 逐句合成（写回 WAV、`ournotes_tts` cue sheet 与 `VoiceIDs`/`voiceCues`；**没有 TTS 服务时必须加 `--no-tts`**，或用 `--script` 配合 `--no-tts`），调用 `materializeSiteStoryAssets()` 补齐云端资源后编译进站点。`ai-site-story` 走 `loadConfig`（默认读 `<仓库根>/config.yaml`，不自动读 `.env`），裸机密钥在 `.env` 时请用 `node --env-file=.env host/tools/ai-site-story.mjs ...` 或先 shell 导出。
+  - `host/tools/ai-site-story.mjs` 进一步把站点目录交给 AI 写作器：生成导演脚本，默认 `tts: true` 用内置 TTS 逐句合成（写回 WAV、`ournotes_tts` cue sheet 与 `VoiceIDs`/`voiceCues`；**没有 TTS 服务时必须加 `--no-tts`**，或用 `--script` 配合 `--no-tts`），调用 `materializeSiteStoryAssets()` 补齐云端资源后编译进站点。`ai-site-story` 走 `loadConfig`（默认读 `<仓库根>/config.yaml`），并在 `loadConfig` 前自动读取 `<仓库根>/.env`（OS 环境变量优先），裸机密钥放在 `.env` 即可自动生效。
   - **缺失规则转场的打包回退（`5aa5fd4`）**：素材池给 `adv_transition_XXXX` 同时注册四位数字短别名（如 `"0005"`）方便匹配 donor；`bundleSiteEpisodeAssets` 打包时解析 `FadeIn`/`FadeOut` 行里非空 `TargetAssetName` 对应的转场规则，找不到且基础 UI 里原本也没有该 key 的记入 `missingTransitions`，最后**把所有对应 `FadeIn`/`FadeOut` 行的 `TargetAssetName` 原地改为 `""`**。播放时 `FadeOut`/`FadeIn` 对空地址回退到 `player._defaultTransitionAssetAddress`，从而避免 `UIError: transition <addr> not in the data` 中断整场渲染（保留原编译的 `Duration` 和 `Parameter1` 颜色）。
     - 注意 4 点边界（源码核实）：
       1. 这个回退**完全静默**——不往 `checked.warnings` 或任何 `warnings` 里写提示，用户不会被告知指定转场被换成了默认转场；
@@ -590,7 +590,7 @@ npm run host:site-story -- --site resources/site --base stories/10610.json --lis
 npm run host:site-story -- --site resources/site --base stories/10610.json \
   --script host/fixtures/director-demo.json --adv 90001 --lang ja --title "ライブのあとで"
 
-# 或者让 AI 从一句话写一份（默认带 TTS；没有 TTS 服务时加 --no-tts。需要 LLM，裸机 .env 需 shell 导出或用 node --env-file=.env）
+# 或者让 AI 从一句话写一份（默认带 TTS；没有 TTS 服务时加 --no-tts。需要 LLM，自动读取仓库根 .env 中的密钥）
 npm run host:ai-site-story -- --site resources/site --base stories/10610.json --lang ja \
   --prompt "ライブのあと、灯と愛音と爽世が次の演奏について話す" --adv 90002 --minutes 2 --no-tts
 

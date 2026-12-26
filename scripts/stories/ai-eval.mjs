@@ -10,7 +10,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { ROOT, loadConfig } from "../../host/config.js";
+import { ROOT, loadConfig, loadDotEnv } from "../../host/config.js";
 import { LLMClient } from "../../host/ai/llm.js";
 import { generateScript } from "../../host/ai/storyWriter.js";
 import { checkScript, compileScript, parseScript } from "../lib/story-author/script.js";
@@ -358,7 +358,8 @@ export const main = async (argv = process.argv.slice(2)) => {
     console.log(usage());
     return 0;
   }
-  const config = loadConfig({ file: process.env.OURNOTES_CONFIG || path.join(ROOT, "config.yaml") });
+  loadDotEnv();
+  const config = loadConfig({ file: process.env.OURNOTES_CONFIG || process.env.OURNOTES_CONFIG_PATH || path.join(ROOT, "config.yaml") });
   const siteDir = config.paths.siteFormat;
   if (!siteDir) throw new Error("paths.siteFormat is empty: set OURNOTES_SITE_FORMAT to a site-format story site");
   if (!config.llm.enabled || !config.llm.model) throw new Error("llm.enabled and llm.model are required");

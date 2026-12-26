@@ -48,7 +48,7 @@
 
 ```bash
 # 复制环境变量模板，填入 OURNOTES_LLM_API_KEY / OURNOTES_LLM_BASE_URL / OURNOTES_LLM_MODEL
-# Compose 会自动读取 .env（仅 Compose 场景自动读取，见下方裸机说明）
+# Compose 会自动读取 .env（裸机宿主入口也会自动读取，见下方说明）
 cp .env.example .env
 
 # 默认启动（CPU / SwiftShader，编码器 auto）
@@ -80,34 +80,28 @@ docker compose down
 
 宿主机直接运行需要 **Node.js ≥ 22**、Chrome / Chromium / Edge 与 `ffmpeg`（根目录 `npm install` 会安装 `ffmpeg-static`；下载失败时设 `video.ffmpegPath` 或 `OURNOTES_FFMPEG` 指向系统 `ffmpeg`）。构建 Rust 原生导出引擎另需 Rust 工具链（`cargo`）。
 
-> **重要：裸机运行不会自动加载 `.env`！**
-> `npm start` 就是 `node host/main.js`，代码里没有 dotenv / `loadEnvFile`，`npm run check`、`npm run tts:check` 和各类基准 CLI 也都不会自动读 `.env`。`.env` 只被 Docker Compose 自动读取。
-> 裸机要让 `.env` 生效，二选一：
-> 1. 用 Node 22+ 自带的 `--env-file=.env` 显式加载（要求 `.env` 文件存在）；
-> 2. 先在 shell 里导出（Bash/Zsh：`set -a; . ./.env; set +a`），再正常运行 `npm start` 等脚本（Windows PowerShell 请用 `$env:OURNOTES_LLM_API_KEY="..."` 等直接设置环境变量）。
+> **裸机运行会自动加载 `.env`（Node 22+ 内置 `process.loadEnvFile`，不依赖 dotenv 包）：**
+> `npm start`、`npm run check`、`npm run tts:check`、`ai-site-story`、`render-story`、`npm run eval:stories` 与 `official-bench.mjs --mode eval` 会在 `loadConfig` 前自动读取 `<仓库根>/.env`（文件不存在时静默忽略）。
+> 优先级为 **已存在的 OS 环境变量 > `.env`**（绝不覆盖已设置的环境变量）；自定义 `.env` 路径可在 OS 环境设 `OURNOTES_ENV_FILE`（相对路径按仓库根解析）。
+> 注意：`NODE_OPTIONS`、`MALLOC_*` 等进程/V8/glibc 启动期参数写进 `.env` 对当前裸机进程不生效（必须在启动前在 OS 环境设置）；直接代码调用 `loadConfig()` 不会自动读 `.env`（测试/嵌入调用保持隔离）。`node --env-file=.env ...` 仍可显式使用且效果兼容。
 
 ```bash
 npm install                        # 根目录一次安装；host 是 npm workspace
 npm run init-config                # 交互式生成 config.yaml 与 .env（也可手动 cp config.example.yaml config.yaml）
 npm run build:rust                 # 可选加速；注意：本地要跑 npm run test:host 前必须先构建 Rust 产物
 
-# 方式 A：显式加载 .env（跨平台，Windows PowerShell 也可用）
-node --env-file=.env host/tools/check.mjs   # 检查配置、29 份人设、ffmpeg、Chrome、站点模式与音色
-node --env-file=.env host/main.js           # 启动 API：http://127.0.0.1:9881
-
-# 方式 B（Bash/Zsh）：先导出 .env，之后直接用 npm scripts
-# set -a; . ./.env; set +a
-# npm run check
-# npm start
+npm run check                      # 自动读 .env：检查配置、29 份人设、ffmpeg、Chrome、站点模式与音色
+npm start                          # 自动读 .env：启动 API：http://127.0.0.1:9881
+# 需要指定其它 .env 路径时（OS 环境变量）：
+# OURNOTES_ENV_FILE=/path/to/.env npm start   # PowerShell: $env:OURNOTES_ENV_FILE="C:\path\to\.env"
 ```
 
 另开一个终端检查服务状态与音色表（`tts:check` 要求配置里 `tts.enabled: true`——即使只列音色不发合成请求，`tts.enabled: false` 也会报错退出 1）：
 
 ```bash
 curl -sS http://127.0.0.1:9881/api/v1/health
-node --env-file=.env host/tools/tts-check.mjs                 # 列出音色（需 tts.enabled: true）
-node --env-file=.env host/tools/tts-check.mjs -- --synthesize # 试音到 output/tts-check/
-# 已 export 环境变量时也可写：npm run tts:check -- --synthesize
+npm run tts:check                 # 列出音色（自动读 .env；需 tts.enabled: true）
+npm run tts:check -- --synthesize # 试音到 output/tts-check/
 ```
 
 配置要点提醒：
@@ -153,8 +147,8 @@ npm run host:render-story -- --site resources/site --story stories/90001.json --
   --motionsync resources/site/vendor/live2dcubismmotionsynccore.min.js \
   --out output --job director-demo
 
-# 让 AI 写一集并编译进站点（没有 TTS 服务时加 --no-tts；密钥需已 export 或改用 node --env-file=.env 调用）
-# node --env-file=.env host/tools/ai-site-story.mjs --site resources/site --base stories/10610.json \
+# 让 AI 写一集并编译进站点（没有 TTS 服务时加 --no-tts；自动读仓库根 .env 中的 LLM/TTS 密钥）
+# npm run host:ai-site-story -- --site resources/site --base stories/10610.json \
 #   --prompt "ライブのあとの会話" --adv 90002 --minutes 2 --no-tts
 
 # 多团极简提示词还原与逐帧对照基准（没有 npm 别名，直接用 node 运行）：
@@ -166,7 +160,7 @@ node scripts/stories/official-bench.mjs --mode baseline
 
 # 3) 提示词还原评测（--mode eval 必须指定 --run；--render 会自动对每个渲染结果跑 frame-audit）
 #    固定读取 <仓库根>/config.yaml（不吃 OURNOTES_CONFIG 文件名，但字段 env 覆盖仍生效；--ensure-corpus 只对 baseline 模式生效）
-node --env-file=.env scripts/stories/official-bench.mjs --mode eval --run quick-eval --pipeline hybrid --render --render-limit 2
+node scripts/stories/official-bench.mjs --mode eval --run quick-eval --pipeline hybrid --render --render-limit 2
 ```
 
 本地资源只落在 `resources/` 与 `cache/`（已 gitignore），仓库不重新分发游戏数据或 Live2D 运行时。`bench-corpus` 的 15 部精选集与 `baseline:stories` 要求的 30 个固定 `OFFICIAL_IDS` 不是同一套语料，后者详见下文与 [host.md](docs/host.md#测试)。
@@ -175,10 +169,10 @@ node --env-file=.env scripts/stories/official-bench.mjs --mode eval --run quick-
 
 | 命令 | 作用 |
 | --- | --- |
-| `npm run init-config`（别名 `npm run init`） | 交互式/非交互式配置向导：生成 `config.yaml` 与 `.env`（裸机使用 `.env` 的方式见上文） |
-| `npm start` | 启动 HTTP API 宿主（`node host/main.js`，默认 `http://127.0.0.1:9881`；裸机不自动读 `.env`） |
+| `npm run init-config`（别名 `npm run init`） | 交互式/非交互式配置向导：生成 `config.yaml` 与 `.env`（裸机宿主入口会自动加载该 `.env`） |
+| `npm start` | 启动 HTTP API 宿主（`node host/main.js`，默认 `http://127.0.0.1:9881`；自动加载 `<仓库根>/.env`，OS 环境变量优先） |
 | `npm run build:rust` / `npm run test:rust` | 构建 / 测试 Rust 原生导出工作区（全部 6 个 crate：`core` / `audio` / `encode` / `bridge` / `cli` / `napi`） |
-| `npm run check` | 检查配置、内置人设、`ffmpeg`、Chrome、站点模式与音色（裸机读 `.env` 用 `node --env-file=.env host/tools/check.mjs`） |
+| `npm run check` | 检查配置、内置人设、`ffmpeg`、Chrome、站点模式与音色（自动加载 `<仓库根>/.env`） |
 | `npm run tts:check` | 列出音色表（需 `tts.enabled: true`；加 `-- --synthesize` 合成试音，支持 `--voice` / `--emotion` / `--text` / `--out` / `--json`） |
 | `npm test`（`npm run test`） | 引擎 / 剧情 / Live2D / 导演脚本 / story-author 单元测试 |
 | `npm run test:host` | 宿主全量测试（队列 / LLM 路由 / AI / RAG / 人设 / TTS / 混音 / 原始帧池 / Rust 导出 / Docker / API / 浏览器冒烟）。**要求先跑过 `npm run build:rust`**（`rustExport.test.mjs` 无跳过断言）；无 Chrome 可设 `OURNOTES_SKIP_BROWSER=1` |
@@ -218,8 +212,8 @@ node --env-file=.env scripts/stories/official-bench.mjs --mode eval --run quick-
 - **Render & export**: fixed `1/30 s` virtual clock, **4-slot PBO** overlap (`pboCount: 4`, render+fence before waiting on oldest slot, single flush per frame, no `gl.flush` in poll loop), shared WebGL2 context `copyTexSubImage2D` (`RGB8` `srcTex` for `alpha: false`, full GL/PACK state restore), BT.709 `I420`/`NV12`, strict FIFO `sendChain` + `lastFrameInPending`/`lastFrameInFlight` recycling guards in `RawFramePipeSender`, Rust `write_chunk_owned` `Arc` zero-copy slice handoff and zero-payload `KIND_REPEAT_FRAME`, `.partial` atomic rename + orphan cleanup on WS disconnect, QSV `veryfast -async_depth 4` / VAAPI `low_power` / NVENC / AMF / `x264` / `x265`. Docker sets `NODE_OPTIONS=--max-old-space-size=1536` (bare-metal sets no heap cap by default).
 - **Audio & TTS**: event-driven mix in both Rust and JS applies SE bus `0.80`, BGM `bgm.volume` (`0.7`), CRI BGM ducking (Voice `0.65`, SE `0.80`, 0.5 s release) and a `-1 dBFS` (`0.8912509`, knee `0.75`) `tanh` soft limiter. Optional GPT-SoVITS / Irodori TTS; Irodori target language is fixed `ja` (controlled by `llm.translateForTts`), and AI beat `ttsCaption` strings containing Han without kana are filtered at normalization/voice-direction stages.
 - **Docker quick start**: `cp .env.example .env` → fill `OURNOTES_LLM_*` in `.env` → `docker compose up -d --build` (service `notes-theater`, image `notes-theater:latest`; logs via `docker compose logs -f notes-theater`).
-- **Bare-metal quick start (`.env` is NOT auto-loaded outside Compose)**:
-  `npm install && npm run init-config && npm run build:rust`, then `node --env-file=.env host/tools/check.mjs` and `node --env-file=.env host/main.js` (or `set -a; . ./.env; set +a` in Bash before `npm start`).
+- **Bare-metal quick start (`.env` auto-loaded via `process.loadEnvFile`, OS env wins)**:
+  `npm install && npm run init-config && npm run build:rust`, then `npm run check` and `npm start` (set OS env `OURNOTES_ENV_FILE` for a custom `.env` path).
 - **Full English guide**: [README.en.md](README.en.md) · Chinese deep-dive docs: [Render host](docs/host.md) · [Story director](docs/story-director.md) · [TTS guide](docs/tts.md)
 
 ## 相关项目与协议

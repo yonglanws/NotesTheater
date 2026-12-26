@@ -234,6 +234,29 @@ const resolveDefaultConfigFile = () => {
   return { file: path.join(ROOT, "config.yaml"), isCustom: false };
 };
 
+// Load `.env` on bare metal via Node >=22's built-in process.loadEnvFile (no dotenv dependency).
+// Precedence: existing process.env (OS environment) > `.env` — process.loadEnvFile never overrides keys that are
+// already set. Path: explicit envPath arg > OURNOTES_ENV_FILE (resolved against `root`) > <root>/.env (ROOT by default).
+// A missing file or directory is a silent no-op; parse/read failures warn (without values) and never crash startup.
+// Entry points call this before loadConfig(); loadConfig itself does NOT auto-load `.env` so unit tests stay isolated.
+export const loadDotEnv = ({ envPath, root = ROOT, logger = console } = {}) => {
+  const fromEnv = envPath === undefined ? process.env.OURNOTES_ENV_FILE : undefined;
+  const chosen = (envPath !== undefined ? String(envPath ?? "") : String(fromEnv ?? "")).trim();
+  const filePath = chosen ? path.resolve(root, chosen) : path.join(root, ".env");
+  try {
+    if (!fs.existsSync(filePath) || !fs.statSync(filePath).isFile()) return { loaded: false, file: filePath };
+    if (typeof process.loadEnvFile !== "function") {
+      logger?.warn?.("[env] process.loadEnvFile is unavailable (Node >=22 required); skipping .env");
+      return { loaded: false, file: filePath };
+    }
+    process.loadEnvFile(filePath);
+    return { loaded: true, file: filePath };
+  } catch (e) {
+    logger?.warn?.(`[env] failed to load ${filePath} (${e?.code || e?.name || "error"}); continuing with current environment`);
+    return { loaded: false, file: filePath };
+  }
+};
+
 // Apply easy-config hardware/memory profile presets BEFORE fine-grained OURNOTES_* env overrides.
 const applyProfilePresets = (cfg, platform = process.platform) => {
   const gpuRaw = String(env("OURNOTES_GPU_PROFILE", "OURNOTES_GPU_MODE") || "").trim().toLowerCase();

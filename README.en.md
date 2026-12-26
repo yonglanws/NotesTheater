@@ -46,7 +46,7 @@ The multi-stage `Dockerfile` bundles the compiled Rust NAPI exporter and CLI, Ch
 
 ```sh
 # Copy the env template and set OURNOTES_LLM_API_KEY / OURNOTES_LLM_BASE_URL / OURNOTES_LLM_MODEL.
-# Docker Compose reads .env automatically (bare-metal runs do NOT — see next section).
+# Docker Compose reads .env automatically (bare-metal host entry points do too — see below).
 cp .env.example .env
 
 # Default startup (CPU / SwiftShader, encoder auto):
@@ -78,34 +78,28 @@ docker compose down
 
 Bare-metal execution requires **Node.js ≥ 22**, Chrome/Chromium/Edge, and `ffmpeg` (`npm install` installs `ffmpeg-static`; if unavailable set `video.ffmpegPath` or `OURNOTES_FFMPEG` to a system `ffmpeg`). Building the native Rust exporter additionally requires a Rust toolchain (`cargo`). For development and tests, see [CONTRIBUTING.md](CONTRIBUTING.md).
 
-> **Important: bare-metal runs do NOT automatically load `.env`!**
-> `npm start` is plain `node host/main.js` — there is no dotenv package or `process.loadEnvFile()` call in the codebase, and `npm run check`, `npm run tts:check`, and the story benchmark CLIs do not read `.env` either. `.env` is read automatically only by Docker Compose.
-> To use `.env` outside Docker, do one of the following:
-> 1. Load it explicitly with Node 22+'s built-in `--env-file=.env` flag (requires `.env` to exist);
-> 2. Export it into your current shell first (Bash/Zsh: `set -a; . ./.env; set +a`) and then run normal `npm` scripts. In Windows PowerShell, set variables directly with `$env:OURNOTES_LLM_API_KEY="..."` etc.
+> **Bare-metal runs automatically load `.env` via Node 22+'s built-in `process.loadEnvFile()` (no dotenv package):**
+> `npm start`, `npm run check`, `npm run tts:check`, `ai-site-story`, `render-story`, `npm run eval:stories`, and `official-bench.mjs --mode eval` load `<repo>/.env` before `loadConfig` (a missing file is ignored).
+> Precedence is **already-set OS environment variables > `.env`** (`process.loadEnvFile` never overrides existing keys). Override the path via OS env `OURNOTES_ENV_FILE` (relative paths resolve from repo `ROOT`).
+> Note: `NODE_OPTIONS` and `MALLOC_*` are read by V8/glibc at process startup, so setting them in `.env` cannot affect an already-started bare-metal process (set them in OS env before launch). Direct `loadConfig()` calls do NOT auto-load `.env` (tests/embeds stay isolated). Node's `--env-file=.env` flag still works and composes cleanly.
 
 ```sh
 npm install                        # one install at repo root; host/ is an npm workspace
 npm run init-config                # interactive wizard generating config.yaml & .env (or: cp config.example.yaml config.yaml)
 npm run build:rust                 # optional speedup; REQUIRED before running `npm run test:host` locally
 
-# Option A: explicit .env loading (cross-platform, including Windows PowerShell)
-node --env-file=.env host/tools/check.mjs   # verify config, 29 personas, ffmpeg, Chrome, site mode, voices
-node --env-file=.env host/main.js           # start API: http://127.0.0.1:9881
-
-# Option B (Bash/Zsh): export .env into the shell, then use regular npm scripts
-# set -a; . ./.env; set +a
-# npm run check
-# npm start
+npm run check                      # auto-loads .env: config, 29 personas, ffmpeg, Chrome, site mode, voices
+npm start                          # auto-loads .env: start API at http://127.0.0.1:9881
+# Custom .env path via OS env:
+# OURNOTES_ENV_FILE=/path/to/.env npm start   # PowerShell: $env:OURNOTES_ENV_FILE="C:\path\to\.env"
 ```
 
 In another terminal, check health and voices (`tts:check` requires `tts.enabled: true` — even list-only mode exits 1 when `tts.enabled` is `false`, although list-only never sends a TTS HTTP request):
 
 ```sh
 curl -sS http://127.0.0.1:9881/api/v1/health
-node --env-file=.env host/tools/tts-check.mjs                 # list voices (requires tts.enabled: true)
-node --env-file=.env host/tools/tts-check.mjs -- --synthesize # synthesize test lines into output/tts-check/
-# With env vars already exported you can also run: npm run tts:check -- --synthesize
+npm run tts:check                 # list voices (auto-loads .env; requires tts.enabled: true)
+npm run tts:check -- --synthesize # synthesize test lines into output/tts-check/
 ```
 
 Key configuration reminders:
@@ -118,7 +112,7 @@ Key configuration reminders:
 
 ### TTS quick links
 
-TTS supports GPT-SoVITS and Irodori-TTS configured through `tts.provider`. Run `npm run tts:check` (with `tts.enabled: true`) to inspect the voice table and `npm run tts:check -- --synthesize` (or `node --env-file=.env host/tools/tts-check.mjs -- --synthesize`) to synthesize one test line per voice into `output/tts-check/`. See the [TTS guide](docs/tts.md).
+TTS supports GPT-SoVITS and Irodori-TTS configured through `tts.provider`. Run `npm run tts:check` (with `tts.enabled: true`, `.env` auto-loaded) to inspect the voice table and `npm run tts:check -- --synthesize` to synthesize one test line per voice into `output/tts-check/`. See the [TTS guide](docs/tts.md).
 
 ## API usage
 
@@ -155,8 +149,8 @@ npm run host:render-story -- --site resources/site --story stories/90001.json --
   --motionsync resources/site/vendor/live2dcubismmotionsynccore.min.js \
   --out output --job director-demo
 
-# AI story to site compilation (add --no-tts if no TTS server is configured; bare-metal .env needs --env-file or shell export)
-# node --env-file=.env host/tools/ai-site-story.mjs --site resources/site --base stories/10610.json \
+# AI story to site compilation (add --no-tts if no TTS server is configured; auto-loads <repo>/.env for keys)
+# npm run host:ai-site-story -- --site resources/site --base stories/10610.json \
 #   --prompt "ライブのあとの会話" --adv 90002 --minutes 2 --no-tts
 
 # Multi-band official short-prompt restoration & frame-audit benchmark (no npm aliases; run via node):
@@ -169,7 +163,7 @@ node scripts/stories/official-bench.mjs --mode baseline
 # 3) Short-prompt restoration eval (--mode eval REQUIRES --run; --render also runs frame-audit automatically per render)
 #    Reads <repo>/config.yaml directly (OURNOTES_CONFIG filename override is ignored here; field env overrides apply).
 #    --ensure-corpus is only forwarded in --mode baseline; run bench-corpus.mjs first for eval.
-node --env-file=.env scripts/stories/official-bench.mjs --mode eval --run quick-eval --pipeline hybrid --render --render-limit 2
+node scripts/stories/official-bench.mjs --mode eval --run quick-eval --pipeline hybrid --render --render-limit 2
 ```
 
 Local assets stay in `resources/` and `cache/` (git-ignored); the repository redistributes no game data or Live2D runtimes. The 15-story `bench-corpus` set is distinct from the 30 fixed `OFFICIAL_IDS` required by `baseline:stories` (documented in [host.md](docs/host.md#测试)).
@@ -178,10 +172,10 @@ Local assets stay in `resources/` and `cache/` (git-ignored); the repository red
 
 | Command | Purpose |
 | --- | --- |
-| `npm run init-config` (alias `npm run init`) | Interactive / non-interactive wizard generating `config.yaml` and `.env` (see above for bare-metal `.env` loading) |
-| `npm start` | Start the HTTP API server (`node host/main.js`, default `http://127.0.0.1:9881`; does not auto-read `.env`) |
+| `npm run init-config` (alias `npm run init`) | Interactive / non-interactive wizard generating `config.yaml` and `.env` (auto-loaded by bare-metal host entry points) |
+| `npm start` | Start the HTTP API server (`node host/main.js`, default `http://127.0.0.1:9881`; auto-loads `<repo>/.env`, OS env wins) |
 | `npm run build:rust` / `npm run test:rust` | Build / test the Rust native exporter workspace (all 6 crates: `core` / `audio` / `encode` / `bridge` / `cli` / `napi`) |
-| `npm run check` | Validate config, built-in personas, `ffmpeg`, Chrome, site mode and voices (use `node --env-file=.env host/tools/check.mjs` to load `.env`) |
+| `npm run check` | Validate config, built-in personas, `ffmpeg`, Chrome, site mode and voices (auto-loads `<repo>/.env`) |
 | `npm run tts:check` | List voices (requires `tts.enabled: true`; `-- --synthesize` synthesizes test WAVs; flags `--voice`, `--emotion`, `--text`, `--out`, `--json`) |
 | `npm test` (`npm run test`) | Engine, story, Live2D, director script and story-author unit tests |
 | `npm run test:host` | Full host tests (queue / LLM routing / AI / RAG / personas / TTS / mixing / raw pool / Rust export / Docker / API / browser smoke). **Requires `npm run build:rust` first** (`rustExport.test.mjs` has no skip); set `OURNOTES_SKIP_BROWSER=1` on machines without Chrome |

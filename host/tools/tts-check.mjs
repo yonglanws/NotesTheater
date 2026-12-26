@@ -10,7 +10,7 @@
 //   npm run tts:check -- --synthesize --voice 高松灯 --emotion 开心喜悦 --text "ありがとう！"
 import fs from "node:fs";
 import path from "node:path";
-import { ensureDirs, loadConfig } from "../config.js";
+import { ensureDirs, loadConfig, loadDotEnv } from "../config.js";
 import { configureFfmpeg } from "../render/ffmpeg.js";
 import { VoiceBook, createTtsClient } from "../tts/tts.js";
 import { hasVoiceReference, voiceSummary } from "../tts/voices.js";
@@ -27,6 +27,7 @@ if (has("--help") || has("-h")) {
   process.exit(0);
 }
 
+loadDotEnv();
 const config = loadConfig({ file: option("--config") ? path.resolve(option("--config")) : undefined });
 const json = has("--json");
 const synthesize = has("--synthesize");

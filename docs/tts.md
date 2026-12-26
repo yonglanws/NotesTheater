@@ -62,7 +62,7 @@ tts:
     - 或设环境变量 `OURNOTES_TTS_API_KEY_ENV=OURNOTES_TTS_API_KEY`（这个环境变量的作用是**修改 `tts.apiKeyEnv` 的值**），然后在进程环境里提供 `OURNOTES_TTS_API_KEY` 的值。
   - TTS 相关的环境变量只有这几个：`OURNOTES_TTS_ENABLED`、`OURNOTES_TTS_PROVIDER`、`OURNOTES_TTS_BASE_URL`、`OURNOTES_TTS_API_KEY_ENV`、`OURNOTES_IRODORI_MODEL`、`OURNOTES_IRODORI_NUM_STEPS`。`tts.timeoutMs`、`tts.retries`、`tts.concurrency`、`tts.voicesFile` **都没有环境变量映射**。
 - 本地/内网地址需要 `security.allowPrivateServiceEndpoints: true`（代码默认 `false`；若不开，默认 `http://127.0.0.1:9880` 本身就会报 `tts.baseUrl` 配置 error）。`init-config` 向导和 `config.example.yaml` 默认已把它设为 `true`。
-- **裸机不会自动读 `.env`**：把 TTS 密钥写进 `.env` 后，Docker Compose 会自动读取；裸机要用 `node --env-file=.env host/tools/tts-check.mjs ...` / `node --env-file=.env host/main.js`，或先在 Bash 执行 `set -a; . ./.env; set +a` 导出后再跑 `npm start` / `npm run tts:check`。
+- **裸机也会自动读 `.env`**：把 TTS 密钥写进 `<仓库根>/.env` 后，Docker Compose 和裸机入口（`npm start` / `npm run tts:check` / `npm run check`）都会自动加载（Node 22+ 内置 `process.loadEnvFile`）；已存在的 OS 环境变量优先（`.env` 不覆盖），自定义路径可用 OS 环境 `OURNOTES_ENV_FILE` 指定。
 
 ## 2. 最小配置
 
@@ -399,21 +399,15 @@ japaneseLine            = hasKana(synthText) || ((speaksJapanese || !!line.ttsTe
 ### 裸机运行命令（注意 `.env` 与 `tts.enabled` 前提）
 
 ```sh
-# 裸机不自动读 .env：要么在 Bash 先 set -a; . ./.env; set +a，要么用 node --env-file=.env 显式传入（要求 .env 文件存在）
+# 裸机 npm run check / npm run tts:check / npm start 都会自动读取 <仓库根>/.env（OS 环境变量优先，无需 set -a 导出）
 
 # npm run check：收集所有配置错误、未知键拼写建议、旧 TTS 字段迁移提示、参考音频缺失与共享别名警告
-node --env-file=.env host/tools/check.mjs
-
-# npm run tts:check 等价入口（列音色或加 --synthesize 试音）
-node --env-file=.env host/tools/tts-check.mjs
-node --env-file=.env host/tools/tts-check.mjs -- --synthesize    # 若直接 node 调用脚本则不需要中间的 --：
-node --env-file=.env host/tools/tts-check.mjs --synthesize --voice 高松灯 --emotion 开心喜悦 --text "ありがとう！" --out output/tts-check
-
-# 已在 shell 导出 .env（或在 Docker 容器内）时，直接用 npm scripts 更顺手：
 npm run check
+
+# npm run tts:check（列音色或加 --synthesize 试音；直接 node 调 host/tools/tts-check.mjs 同样自动读 .env，且参数不用加 --）
 npm run tts:check
-npm run tts:check -- --voice 高松灯
 npm run tts:check -- --synthesize
+node host/tools/tts-check.mjs --synthesize --voice 高松灯 --emotion 开心喜悦 --text "ありがとう！" --out output/tts-check
 ```
 
 **`tts-check` 的前置硬性条件（列表模式也一样）**：`host/tools/tts-check.mjs` 在检查 `--synthesize` 标志**之前**就先检查 `tts.enabled` 和 `tts.baseUrl`——只要 `tts.enabled` 为 `false`（`.env.example` 模板默认就是 `false`！）或 `tts.baseUrl` 为空，**即使不加 `--synthesize` 只想列出音色表，也会报错并退出码 1**。列表模式满足这两项后**不会发送任何 TTS HTTP 请求**（也不会因缺参考音频而无网络超时），音色列表从配置与 `voicesFile` 构建（即使 `voices` 为空只有 `defaultVoice` 也能列出并以 0 退出）。
@@ -466,7 +460,7 @@ API 同步/异步结果与 `.story.json`（API 写的任务 story 包装文件�
 
 | 现象 | 原因与处理 |
 | --- | --- |
-| `.env` 里改了 TTS 配置但裸机运行没反应 | 裸机 `npm start` / `tts:check` / `check` 不读 `.env`。改用 `node --env-file=.env ...` 或 shell 导出 `.env`；并注意 `tts.voicesFile` 和 `llm.translateForTts` 的 YAML 路径（前者无 env，后者 env 名是 `OURNOTES_LLM_TRANSLATE`） |
+| `.env` 里改了 TTS 配置但裸机运行没反应 | 裸机 `npm start` / `tts:check` / `check` 会自动读 `<仓库根>/.env`，但**已存在的 OS 环境变量优先**（检查 shell export / PowerShell `$env:` 是否压住了 `.env` 里的同名值），或改的是 YAML-only 字段（`tts.voicesFile` 无 env 映射；翻译开关 env 名是 `OURNOTES_LLM_TRANSLATE`） |
 | `TTS connection failed` | `tts.baseUrl` 不对，或 TTS 服务没启动；先 `curl <baseUrl>/` 确认可达。若 `baseUrl` 是局域网/回环地址，确认 `security.allowPrivateServiceEndpoints: true` |
 | 内网地址报 `private` / 不允许私有地址（`tts.baseUrl` 报 error） | 代码默认 `security.allowPrivateServiceEndpoints: false`，且默认 `baseUrl` 就是 `127.0.0.1`；在 `config.yaml` 设 `security.allowPrivateServiceEndpoints: true` |
 | TTS 返回 401 / 403，或服务端要求鉴权但宿主没发 key | `tts.apiKeyEnv` 默认是 `""`（不发 key），只设 `OURNOTES_TTS_API_KEY` 环境变量不够。必须设 `tts.apiKeyEnv: OURNOTES_TTS_API_KEY`（或 `OURNOTES_TTS_API_KEY_ENV=OURNOTES_TTS_API_KEY`）并提供对应的密钥环境变量值 |

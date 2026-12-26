@@ -6,7 +6,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { loadConfig } from "../config.js";
+import { loadConfig, loadDotEnv } from "../config.js";
 import { configureFfmpeg } from "../render/ffmpeg.js";
 import { Renderer } from "../render/renderer.js";
 
@@ -83,6 +83,7 @@ const main = async () => {
     throw new Error(`${o.story}: not an ournotes story manifest (format ${manifest.format})`);
   const language = o.lang || manifest.language || "ja";
 
+  loadDotEnv();
   const cfg = loadConfig({ file: path.join(ROOT, "config.yaml") });
   cfg.paths.site = site;
   cfg.paths.output = path.resolve(ROOT, o.out);

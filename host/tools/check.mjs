@@ -3,7 +3,7 @@
 // `npm run tts:check -- --synthesize` to make a real voice sample. Exit status 1 means an error the host cannot run
 // with (for example a missing story site or an unreadable voices file).
 import path from "node:path";
-import { loadConfig, ensureDirs } from "../config.js";
+import { loadConfig, loadDotEnv, ensureDirs } from "../config.js";
 import { formatReport, runDoctor } from "../doctor.js";
 
 const args = process.argv.slice(2);
@@ -19,6 +19,7 @@ if (args.includes("--help") || args.includes("-h")) {
 const file = option("--config");
 const json = args.includes("--json");
 try {
+  loadDotEnv();
   const config = loadConfig({ file: file ? path.resolve(file) : undefined });
   ensureDirs(config);
   const report = runDoctor(config);

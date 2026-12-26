@@ -7,7 +7,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { LLMClient } from "../ai/llm.js";
 import { generateScript, prepareScript } from "../ai/storyWriter.js";
-import { loadConfig } from "../config.js";
+import { loadConfig, loadDotEnv } from "../config.js";
 import { configureFfmpeg } from "../render/ffmpeg.js";
 import { createTtsClient, synthesizeStory, VoiceBook } from "../tts/tts.js";
 import { buildSiteStory } from "./site-story.mjs";
@@ -42,6 +42,7 @@ export const parseArgs = (argv) => {
 const main = async () => {
   const o = parseArgs(process.argv.slice(2));
   const site = path.resolve(o.site);
+  loadDotEnv();
   const cfg = loadConfig({ file: o.config ? path.resolve(o.config) : undefined });
   if (!cfg.llm.enabled || !cfg.llm.model) throw new Error("llm.enabled and llm.model are required in the config");
   const client = new LLMClient({ ...cfg.llm, apiKey: cfg.secrets.llmApiKey },

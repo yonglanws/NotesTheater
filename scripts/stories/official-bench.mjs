@@ -8,7 +8,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { ROOT, loadConfig } from "../../host/config.js";
+import { ROOT, loadConfig, loadDotEnv } from "../../host/config.js";
 import { LLMClient } from "../../host/ai/llm.js";
 import { DEFAULT_BUILTIN_PERSONA_DIR, parsePersona, resolveBuiltinPersonaDir } from "../../host/ai/personas.js";
 import { generateScript, prepareScript } from "../../host/ai/storyWriter.js";
@@ -1021,6 +1021,7 @@ export const runEvalMode = async ({
   if (!runName || !/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(runName)) {
     throw new Error("--run must be a safe name (letters, digits, . _ -)");
   }
+  loadDotEnv({ logger });
   const cfg = loadConfig({ file: configFile });
   if (!cfg.llm.enabled || !cfg.llm.model) throw new Error("llm.enabled and llm.model are required in config");
   const secrets = [cfg.secrets.llmApiKey, cfg.secrets.ttsApiKey, cfg.secrets.apiKey]

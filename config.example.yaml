@@ -26,9 +26,10 @@
 #         > config.yaml (可用 OURNOTES_CONFIG / OURNOTES_CONFIG_PATH 指定自定义路径) > 内置默认值
 # 并非所有字段都有 env 入口：例如 llm.fallbackModels / llm.modelExtraBody / llm.stageModels / tts.voicesFile 仅支持写在本文件。
 # 密钥只从环境变量读取；不要把 API Key 写进本文件。
-# .env 仅由 Docker Compose 自动读取；裸机 `npm start` / `npm run check` 不会自动加载 .env！
-#   裸机使用 .env 请显式执行 `node --env-file=.env host/main.js` / `node --env-file=.env host/tools/check.mjs`，
-#   或先在 shell 中导出变量（Bash: `set -a; . ./.env; set +a`）后再运行 `npm start` / `npm run check`。
+# .env 在 Docker Compose 和裸机宿主入口中都会自动加载：裸机 `npm start` / `npm run check` / `npm run tts:check` /
+#   `ai-site-story` / `render-story` / `npm run eval:stories` / `official-bench.mjs --mode eval` 在 `loadConfig` 前用
+#   Node 22+ 内置 `process.loadEnvFile` 读取 `<仓库根>/.env`（不依赖 dotenv，文件不存在则忽略，不覆盖已存在的 OS 环境变量）。
+#   自定义 `.env` 路径用 OS 环境变量 `OURNOTES_ENV_FILE` 指定；直接代码调用 `loadConfig()` 本身不自动读 `.env`（保持测试隔离）。
 # 角色很多时，音色表放在 voices.yaml（格式见 voices.example.yaml），这里只写 voicesFile。
 # 运行 `npm run check` 检查配置、ffmpeg、Chrome、站点、音色；运行 `npm start` 启动服务。
 

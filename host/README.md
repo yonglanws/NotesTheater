@@ -17,19 +17,14 @@ npm install
 npm run init-config  # 交互式生成 config.yaml 与 .env（也可手动 cp config.example.yaml config.yaml）
 npm run build:rust   # 可选加速：编译 native/ournotes-export-rs 原生导出引擎（NAPI addon + CLI）。本地跑 test:host 前必须先跑这一步！
 
-# 重要：裸机 npm scripts 不会自动读取 .env（.env 只有 Docker Compose 自动读）！
-# 方式 A：用 Node 22+ 原生 --env-file 显式加载（跨平台）
-node --env-file=.env host/tools/check.mjs     # 等价 npm run check：配置、29 份内置人设、ffmpeg、Chrome、站点模式、音色
-node --env-file=.env host/main.js             # 等价 npm start：启动 API http://127.0.0.1:9881
-
-# 方式 B（Bash/Zsh）：先导出 .env，再用 npm scripts
-# set -a; . ./.env; set +a
-# npm run check
-# npm start
+# 裸机宿主入口自动读取 <仓库根>/.env（Node 22+ 内置 process.loadEnvFile；不覆盖已存在的 OS 环境变量，文件不存在则忽略）
+# 自定义 .env 路径可在 OS 环境设 OURNOTES_ENV_FILE=/path/to/.env；也可继续用 node --env-file=.env 显式加载
+npm run check                       # 配置、29 份内置人设、ffmpeg、Chrome、站点模式、音色（自动读 .env）
+npm start                           # 启动 API http://127.0.0.1:9881（自动读 .env）
 
 # tts:check 要求配置中 tts.enabled: true（即使只列音色不发请求，tts.enabled: false 也会报错退出 1）
-node --env-file=.env host/tools/tts-check.mjs                  # 列出音色
-node --env-file=.env host/tools/tts-check.mjs --synthesize     # 逐角色试音到 output/tts-check/（或在已导出 env 的 shell 里用 npm run tts:check -- --synthesize）
+npm run tts:check                              # 列出音色（自动读 .env）
+npm run tts:check -- --synthesize              # 逐角色试音到 output/tts-check/
 ```
 
 本地/内网 LLM、RAG、TTS 服务需要 `security.allowPrivateServiceEndpoints: true`（代码默认 `false`，`init-config` 向导与 `config.example.yaml` 已默认设为 `true`）。Docker 部署时 Compose 服务名为 `notes-theater`（默认镜像 `notes-theater:latest`，运维命令 `docker compose logs -f notes-theater`、`docker compose exec notes-theater npm run check`），镜像默认 `NODE_OPTIONS=--max-old-space-size=1536` 与 `OURNOTES_ASSETS_CLOUD_ONLY=true`，支持纯环境变量启动。
@@ -41,7 +36,7 @@ node --env-file=.env host/tools/tts-check.mjs --synthesize     # 逐角色试音
 - **原生 Rust 加速与导出管线**：`host/export/` 与 `native/ournotes-export-rs/`（6 个 crate：`core`/`audio`/`encode`/`bridge`/`cli`/`napi`）提供 NAPI-RS / CLI 双后端：4-slot PBO overlap（`pboCount: 4`）、共享 WebGL2 上下文 NV12/I420 转换（`alpha: false` 时 `RGB8` 源纹理修正）、`RawFramePipeSender` 严格 FIFO `sendChain` 与 `lastFrame` 回收守卫、WS 16 字节头批包与 Rust `write_chunk_owned` `Arc` 零拷贝切片、零负载 `KIND_REPEAT_FRAME` 复帧、QSV `veryfast -async_depth 4` 与 VAAPI `low_power`、`.partial` 原子改名与断连清理。事件混音（`mix_recording_events` 与 JS 回退一致）带固定 SE 总线 `0.80`、CRI BGM ducking（Voice 0.65 / SE 0.80）与 `-1 dBFS` `tanh` 软限幅。未构建、不可用或报错时导出自动回退 JS/FFmpeg（但 `test:host` 要求本地产物存在）。
 - **安全与密钥**：密钥只从 `*apiKeyEnv` 指向的环境变量读取。`tts.apiKeyEnv` 代码默认 `""`（不发送 TTS 密钥）——要让宿主读取 `OURNOTES_TTS_API_KEY`，需设 `tts.apiKeyEnv` 或 `OURNOTES_TTS_API_KEY_ENV` 为该变量名。TTS 音色表使用宿主自有结构（`tts.defaultVoice` 三键 + `tts.voices`/`tts.voicesFile`）。
 
-命令行工具（不自动读 `.env`，需要环境变量时可改用 `node --env-file=.env <脚本>` 或在 shell 先导出）：
+命令行工具（`render-story.mjs` 与 `ai-site-story.mjs` 会自动读 `<仓库根>/.env`；`fetch-story.mjs` 与纯编译工具 `site-story.mjs` 不走 `loadConfig`）：
 
 ```sh
 node host/tools/fetch-story.mjs --adv 10610 --lang ja --out resources/site
