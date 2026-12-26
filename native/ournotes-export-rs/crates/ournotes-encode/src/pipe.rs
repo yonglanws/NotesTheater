@@ -2,6 +2,7 @@
 
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
+use std::process::ChildStderr;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
@@ -161,6 +162,34 @@ fn write_frames_loop(
     Ok(written_chunks)
 }
 
+const STDERR_TAIL_CAP: usize = 64 * 1024;
+
+/// Continuously drain ffmpeg stderr on its own thread so the OS pipe buffer can never fill up mid-render and
+/// deadlock the writer thread. Keeps only a bounded 64 KiB tail ring for error diagnostics; returns the tail on EOF.
+fn spawn_stderr_drain(mut stderr: ChildStderr) -> io::Result<JoinHandle<Vec<u8>>> {
+    std::thread::Builder::new()
+        .name("ournotes-export-stderr".into())
+        .spawn(move || {
+            let mut tail: Vec<u8> = Vec::with_capacity(STDERR_TAIL_CAP);
+            let mut chunk = [0u8; 8192];
+            loop {
+                match stderr.read(&mut chunk) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        tail.extend_from_slice(&chunk[..n]);
+                        if tail.len() > STDERR_TAIL_CAP {
+                            let excess = tail.len() - STDERR_TAIL_CAP;
+                            tail = tail.split_off(excess);
+                        }
+                    }
+                    Err(ref e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
+                }
+            }
+            tail
+        })
+}
+
 #[derive(Clone)]
 pub struct PipeAbortHandle {
     child: Arc<Mutex<Option<Child>>>,
@@ -207,6 +236,7 @@ pub struct PipeSession {
     recycle_rx: mpsc::Receiver<Vec<u8>>,
     spare: Vec<Vec<u8>>,
     writer: Option<JoinHandle<io::Result<u64>>>,
+    stderr_thread: Option<JoinHandle<Vec<u8>>>,
     frames: u64,
     deduped_frames: u64,
     last_in_hash: Option<u64>,
@@ -330,17 +360,46 @@ impl PipeSession {
         let mut child = cmd
             .spawn()
             .map_err(|e| format!("failed to spawn ffmpeg pipe encoder: {e}"))?;
-        let child_stdin = child
-            .stdin
-            .take()
-            .ok_or_else(|| "ffmpeg child stdin unavailable".to_owned())?;
+        let child_stdin = match child.stdin.take() {
+            Some(s) => s,
+            None => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err("ffmpeg child stdin unavailable".to_owned());
+            }
+        };
+        let child_stderr = match child.stderr.take() {
+            Some(s) => s,
+            None => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err("ffmpeg child stderr unavailable".to_owned());
+            }
+        };
+        let stderr_thread = match spawn_stderr_drain(child_stderr) {
+            Ok(h) => h,
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("failed to spawn stderr drain thread: {e}"));
+            }
+        };
 
         let (tx, rx) = mpsc::sync_channel::<PipeBuf>(QUEUED_FRAMES);
         let (recycle_tx, recycle_rx) = mpsc::sync_channel::<Vec<u8>>(QUEUED_FRAMES + 2);
-        let writer = std::thread::Builder::new()
+        let writer = match std::thread::Builder::new()
             .name("ournotes-export-writer".into())
             .spawn(move || write_frames_loop(child_stdin, rx, recycle_tx))
-            .map_err(|e| format!("failed to spawn writer thread: {e}"))?;
+        {
+            Ok(w) => w,
+            Err(e) => {
+                drop(tx);
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = stderr_thread.join();
+                return Err(format!("failed to spawn writer thread: {e}"));
+            }
+        };
 
         Ok(Self {
             output: opts.output.clone(),
@@ -358,6 +417,7 @@ impl PipeSession {
             recycle_rx,
             spare: Vec::with_capacity(QUEUED_FRAMES + 2),
             writer: Some(writer),
+            stderr_thread: Some(stderr_thread),
             frames: 0,
             deduped_frames: 0,
             last_in_hash: None,
@@ -671,9 +731,24 @@ impl PipeSession {
         if self.aborted.load(Ordering::Acquire) || writer_res.is_err() {
             let _ = child.kill();
         }
-        let output = child
-            .wait_with_output()
-            .map_err(|e| format!("failed to wait on ffmpeg: {e}"))?;
+        // stderr is already being drained concurrently by stderr_thread, so wait() (never wait_with_output,
+        // which would try to read already-taken pipes) followed by joining the drain thread is deadlock-free.
+        let status = match child.wait() {
+            Ok(s) => s,
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                if let Some(h) = self.stderr_thread.take() {
+                    let _ = h.join();
+                }
+                return Err(format!("failed to wait on ffmpeg: {e}"));
+            }
+        };
+        let stderr_bytes = self
+            .stderr_thread
+            .take()
+            .and_then(|h| h.join().ok())
+            .unwrap_or_default();
 
         if self.aborted.load(Ordering::Acquire) {
             let _ = std::fs::remove_file(&self.partial);
@@ -684,12 +759,12 @@ impl PipeSession {
             let _ = std::fs::remove_file(&self.partial);
             return Err(format!("ffmpeg stdin write error: {e}"));
         }
-        if !output.status.success() {
+        if !status.success() {
             let _ = std::fs::remove_file(&self.partial);
-            let stderr = String::from_utf8_lossy(&output.stderr);
+            let stderr = String::from_utf8_lossy(&stderr_bytes);
             return Err(format!(
                 "ffmpeg pipe-encode exited with {}: {}",
-                output.status,
+                status,
                 stderr.trim()
             ));
         }
@@ -729,6 +804,9 @@ impl PipeSession {
         if let Some(w) = self.writer.take() {
             let _ = w.join();
         }
+        if let Some(h) = self.stderr_thread.take() {
+            let _ = h.join();
+        }
         let _ = std::fs::remove_file(&self.partial);
         let _ = std::fs::remove_file(&self.output);
     }
@@ -743,6 +821,9 @@ impl Drop for PipeSession {
         }
         if let Some(w) = self.writer.take() {
             let _ = w.join();
+        }
+        if let Some(h) = self.stderr_thread.take() {
+            let _ = h.join();
         }
         // `finish()` already renamed `partial` -> `output`; if `partial` still exists here,
         // the session ended without finishing cleanly, so always clean up the temp file.
@@ -1199,6 +1280,7 @@ mod tests {
             recycle_rx,
             spare: Vec::new(),
             writer: Some(writer),
+            stderr_thread: None,
             frames: 0,
             deduped_frames: 0,
             last_in_hash: None,
@@ -1267,6 +1349,7 @@ mod tests {
             recycle_rx,
             spare: Vec::new(),
             writer: Some(writer),
+            stderr_thread: None,
             frames: 0,
             deduped_frames: 0,
             last_in_hash: None,
@@ -1326,6 +1409,7 @@ mod tests {
             recycle_rx,
             spare: Vec::new(),
             writer: Some(writer),
+            stderr_thread: None,
             frames: 0,
             deduped_frames: 0,
             last_in_hash: None,
@@ -1349,5 +1433,243 @@ mod tests {
         let bytes = written.lock().unwrap();
         let first_bytes: Vec<u8> = bytes.chunks_exact(frame_bytes).map(|c| c[0]).collect();
         assert_eq!(first_bytes, vec![0x33, 0x44, 0x44, 0x44]);
+    }
+
+    struct TempTestDir(PathBuf);
+
+    impl Drop for TempTestDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn node_exe_for_test() -> PathBuf {
+        if let Ok(p) = std::env::var("NODE")
+            && !p.trim().is_empty()
+        {
+            return PathBuf::from(p);
+        }
+        let exe_name = if cfg!(windows) { "node.exe" } else { "node" };
+        if let Some(paths) = std::env::var_os("PATH") {
+            for dir in std::env::split_paths(&paths) {
+                let candidate = dir.join(exe_name);
+                if candidate.is_file() {
+                    return candidate;
+                }
+            }
+        }
+        PathBuf::from(exe_name)
+    }
+
+    /// Writes a fake `ffmpeg` wrapper (`.cmd` on Windows, executable `.sh` on Unix) that forwards its arguments to
+    /// a Node script. ffmpeg-specific args are simply ignored by the script; the last arg is the output `.partial`.
+    fn make_fake_ffmpeg(script_js: &str) -> (TempTestDir, PathBuf) {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "ournotes-fake-ffmpeg-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let guard = TempTestDir(dir.clone());
+        std::fs::write(dir.join("fake_enc.js"), script_js).unwrap();
+        let node = node_exe_for_test();
+        let wrapper = if cfg!(windows) {
+            let p = dir.join("fake-ffmpeg.cmd");
+            std::fs::write(
+                &p,
+                format!(
+                    "@echo off\r\n\"{}\" \"%~dp0fake_enc.js\" %*\r\n",
+                    node.display()
+                ),
+            )
+            .unwrap();
+            p
+        } else {
+            let p = dir.join("fake-ffmpeg.sh");
+            std::fs::write(
+                &p,
+                format!(
+                    "#!/bin/sh\nexec \"{}\" \"$(dirname \"$0\")/fake_enc.js\" \"$@\"\n",
+                    node.display()
+                ),
+            )
+            .unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            p
+        };
+        (guard, wrapper)
+    }
+
+    fn fake_encode_opts(ffmpeg: PathBuf, output: PathBuf) -> PipeEncodeOptions {
+        PipeEncodeOptions {
+            ffmpeg,
+            output,
+            width: 64,
+            height: 64,
+            fps: 30,
+            format: PipeFormat::Yuv420p,
+            codec: Codec::H264,
+            // Explicit software choice avoids resolve_encoder hardware probe spawns on the fake wrapper.
+            encoder_choice: "libx264".to_owned(),
+            crf: 20,
+            preset: None,
+            gop: None,
+            faststart: false,
+            rust_yuv_convert: false,
+            low_power: false,
+            dedup: false,
+        }
+    }
+
+    fn run_with_timeout<T, F>(label: &str, f: F) -> T
+    where
+        F: FnOnce() -> T + Send + 'static,
+        T: Send + 'static,
+    {
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(f());
+        });
+        match rx.recv_timeout(std::time::Duration::from_secs(45)) {
+            Ok(v) => v,
+            Err(e) => panic!("{label} timed out (likely ffmpeg pipe deadlock): {e}"),
+        }
+    }
+
+    #[test]
+    fn pipe_session_drains_over_5mb_stderr_before_stdin_without_deadlock() {
+        // Writes 6.25 MiB synchronously to stderr (fd 2) BEFORE reading any stdin byte: without a concurrent stderr
+        // drain thread the OS pipe buffer fills and both sides deadlock. Then consumes stdin and writes output.
+        let js = r#"
+const fs = require('node:fs');
+const out = process.argv[process.argv.length - 1];
+const chunk = Buffer.alloc(8192, 0x61);
+for (let i = 0; i < 800; i++) fs.writeSync(2, chunk);
+let bytes = 0;
+process.stdin.on('data', (b) => { bytes += b.length; });
+process.stdin.on('end', () => {
+  fs.writeSync(2, Buffer.from('FAKE_STDERR_TAIL_MARKER stdin=' + bytes + '\n'));
+  fs.writeFileSync(out, Buffer.from('fake-mp4-bytes'));
+  process.exit(0);
+});
+process.stdin.resume();
+"#;
+        let (dir_guard, ffmpeg) = make_fake_ffmpeg(js);
+        let output = dir_guard.0.join("out.mp4");
+        let partial = partial_output_path(&output);
+        let output_in = output.clone();
+
+        let (ok, frames, size) = run_with_timeout("heavy stderr pipe session", move || {
+            let mut session = PipeSession::open(&fake_encode_opts(ffmpeg, output_in)).unwrap();
+            let frame = vec![0x42u8; 64 * 64 * 3 / 2];
+            for _ in 0..100 {
+                session
+                    .write_chunk(&frame, Some(1), 1, Some(false))
+                    .unwrap();
+            }
+            let res = session.finish().unwrap();
+            (res.ok, res.frames, res.file_size)
+        });
+        assert!(ok);
+        assert_eq!(frames, 100);
+        assert_eq!(size, b"fake-mp4-bytes".len() as u64);
+        assert_eq!(std::fs::read(&output).unwrap(), b"fake-mp4-bytes");
+        assert!(!partial.exists());
+    }
+
+    #[test]
+    fn pipe_session_failed_finish_uses_bounded_stderr_tail_and_removes_partial() {
+        let js = r#"
+const fs = require('node:fs');
+const out = process.argv[process.argv.length - 1];
+const chunk = Buffer.alloc(8192, 0x62);
+for (let i = 0; i < 800; i++) fs.writeSync(2, chunk);
+fs.writeSync(2, Buffer.from('\nFINAL_DIAGNOSTIC_LINE_42\n'));
+process.stdin.on('data', () => {});
+process.stdin.on('end', () => {
+  fs.writeFileSync(out, Buffer.from('partial-garbage'));
+  process.exit(3);
+});
+process.stdin.resume();
+"#;
+        let (dir_guard, ffmpeg) = make_fake_ffmpeg(js);
+        let output = dir_guard.0.join("fail.mp4");
+        let partial = partial_output_path(&output);
+        let output_in = output.clone();
+
+        let err = run_with_timeout("failing heavy stderr pipe session", move || {
+            let mut session = PipeSession::open(&fake_encode_opts(ffmpeg, output_in)).unwrap();
+            let frame = vec![0x11u8; 64 * 64 * 3 / 2];
+            for _ in 0..100 {
+                session
+                    .write_chunk(&frame, Some(1), 1, Some(false))
+                    .unwrap();
+            }
+            session.finish().unwrap_err()
+        });
+        assert!(
+            err.contains("FINAL_DIAGNOSTIC_LINE_42"),
+            "error should include stderr tail marker, got: {err}"
+        );
+        assert!(
+            err.trim_end().ends_with("FINAL_DIAGNOSTIC_LINE_42"),
+            "tail marker must be the end of stderr: {}",
+            err.len()
+        );
+        assert!(
+            err.len() < 80 * 1024,
+            "stderr summary must stay bounded (~64 KiB), got {} bytes",
+            err.len()
+        );
+        assert!(
+            !partial.exists(),
+            ".partial must be removed on failed finish"
+        );
+        assert!(
+            !output.exists(),
+            "failed finish must not rename partial into final output"
+        );
+    }
+
+    #[test]
+    fn pipe_session_drop_removes_partial_when_encoder_never_finishes() {
+        let js = r#"
+const fs = require('node:fs');
+const out = process.argv[process.argv.length - 1];
+fs.writeFileSync(out, Buffer.from('partial-in-progress'));
+process.stdin.on('data', () => {});
+process.stdin.on('end', () => { setInterval(() => {}, 1000); });
+process.stdin.resume();
+"#;
+        let (dir_guard, ffmpeg) = make_fake_ffmpeg(js);
+        let output = dir_guard.0.join("dropped.mp4");
+        let partial = partial_output_path(&output);
+        let output_in = output.clone();
+        let partial_in = partial.clone();
+
+        let (partial_left, output_left) =
+            run_with_timeout("drop of unfinished pipe session", move || {
+                let mut session = PipeSession::open(&fake_encode_opts(ffmpeg, output_in)).unwrap();
+                let frame = vec![0x33u8; 64 * 64 * 3 / 2];
+                for _ in 0..3 {
+                    session
+                        .write_chunk(&frame, Some(1), 1, Some(false))
+                        .unwrap();
+                }
+                drop(session);
+                (partial_in.exists(), output.exists())
+            });
+        assert!(!partial_left, ".partial must be removed by Drop");
+        assert!(
+            !output_left,
+            "output must not exist for dropped unfinished session"
+        );
     }
 }
