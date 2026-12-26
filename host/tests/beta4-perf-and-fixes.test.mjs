@@ -9,6 +9,71 @@ import { extractPromptMentionedModels, fallbackCastPlan } from "../ai/staged.js"
 import { Sq8VectorStore } from "../rag/vectorIndex.js";
 import { Live2DDrawing } from "../../src/live2d/drawing.js";
 
+function translationX(x) {
+  return new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, x, 0, 0, 1]);
+}
+
+function makeMatrixBatchDrawing(transforms) {
+  const calls = { multiDraw: [], drawElements: 0, appliedWorlds: [] };
+  let lastCounts = null;
+  const multiDrawExt = {
+    multiDrawElementsWEBGL(_mode, counts, _co, _type, _offsets, _oo, count) {
+      lastCounts = counts;
+      calls.multiDraw.push({ counts: Array.from(counts.slice(0, count)), count });
+    },
+  };
+  const gl = {
+    TRIANGLES: 4, UNSIGNED_SHORT: 0x1403, ARRAY_BUFFER: 0x8892, DYNAMIC_DRAW: 0x88e8,
+    getExtension: (name) => (name === "WEBGL_multi_draw" ? multiDrawExt : null),
+    enable: () => {}, disable: () => {}, blendFuncSeparate: () => {}, blendEquationSeparate: () => {},
+    depthMask: () => {}, depthFunc: () => {}, cullFace: () => {}, colorMask: () => {},
+    bindVertexArray: () => {}, bindBuffer: () => {}, bufferData: () => {}, bufferSubData: () => {},
+    drawElements: () => { calls.drawElements++; },
+  };
+  const mat = { keywords: [], floats: {}, colors: {} };
+  const prog = {
+    apply: (sheets) => {
+      const m = sheets[3] && sheets[3].unity_ObjectToWorld;
+      calls.appliedWorlds.push(m ? m[12] : null);
+    },
+  };
+  const state = {
+    src: 1, dst: 0, srcA: 1, dstA: 0, op: 0, opA: 0, colMask: 15, zTest: 0, zWrite: 0, cull: 0,
+    offsetFactor: 0, offsetUnits: 0, stencilFront: [0, 0, 0, 0], stencilBack: [0, 0, 0, 0],
+  };
+  const tex = { id: "tex0" };
+  const drawing = Object.create(Live2DDrawing.prototype);
+  drawing.gl = gl;
+  drawing.lib = { program: () => prog, state: () => state };
+  drawing.ch = {
+    isShowing: true,
+    renderers: transforms.map((transform, i) => ({
+      index: i, enabled: true, sortingOrder: 0, material: mat, texture: tex, transform,
+      lightingEnabled: 0, multiplyColor: [1, 1, 1, 1], screenColor: [0, 0, 0, 1], maskTile: null, maskTransform: null,
+      meshes: [{ pos: new Float32Array(4), color: new Float32Array(4) }], front: 0,
+    })),
+    multiplyTexture: { texture: null, uv: { x: 0, y: 0, z: 1, w: 1 }, intensity: 0, amplitude: { x: 0, y: 0 }, frequency: 0 },
+    rc: { opacity: 1 },
+    rim: { enabled: false, threshold: 0, smoothness: 0, color: null },
+    shadowIntensity: 0,
+  };
+  drawing.white = tex;
+  drawing.textures = new Map([[tex, tex]]);
+  drawing.slots = transforms.map((_t, i) => ({ base: i * 2, first: i * 6, count: 6, pos: null, color: null }));
+  drawing.positions = new Float32Array(transforms.length * 4);
+  drawing.colors = new Float32Array(transforms.length * 8);
+  drawing.buf = { pos: {}, color: {} };
+  drawing.indexType = gl.UNSIGNED_SHORT;
+  drawing.indexSize = 2;
+  drawing.last = { prog: null, state: null, vao: null };
+  drawing.multiDraw = multiDrawExt;
+  drawing._batch = null;
+  drawing.batchCounts = new Int32Array(Math.max(1, transforms.length));
+  drawing.batchOffsets = new Int32Array(Math.max(1, transforms.length));
+  drawing._vao = () => ({});
+  return { drawing, calls, lastCountsRef: () => lastCounts };
+}
+
 describe("MSST beta4 optimizations & fixes ported to ournotes-player", () => {
   test("Sq8VectorStore uses contiguous Int8Array slab across load, dot, prune, and save", () => {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "on-sq8-contig-"));
@@ -156,6 +221,81 @@ describe("MSST beta4 optimizations & fixes ported to ournotes-player", () => {
     assert.deepEqual(calls.multiDraw[0].counts, [6, 9]);
     assert.deepEqual(calls.multiDraw[0].offsets, [0, 12]);
     assert.equal(calls.drawElements, 2);
+  });
+
+  test("Live2DDrawing batches equal matrix values across distinct Transform instances with preallocated Int32Array reuse", () => {
+    const mat = translationX(3);
+    const transforms = [0, 1, 2, 3].map((i) => ({ id: `t${i}`, localToWorld: () => mat }));
+    const { drawing, calls, lastCountsRef } = makeMatrixBatchDrawing(transforms);
+    const items = drawing.items([]);
+    const frameOf = (_it, prev) => ({ prev, globals: {}, perObject: (t) => ({ unity_ObjectToWorld: t.localToWorld() }) });
+    Live2DDrawing.drawItems(items, frameOf);
+    assert.equal(calls.multiDraw.length, 1);
+    assert.equal(calls.multiDraw[0].count, 4);
+    assert.deepEqual(calls.multiDraw[0].counts, [6, 6, 6, 6]);
+    assert.equal(calls.drawElements, 0);
+    assert.equal(calls.appliedWorlds.length, 1, "merged batch applies per-object uniforms once");
+
+    const firstCounts = lastCountsRef();
+    assert.ok(firstCounts instanceof Int32Array);
+    calls.multiDraw.length = 0;
+    Live2DDrawing.drawItems(items, frameOf);
+    assert.equal(calls.multiDraw.length, 1);
+    assert.equal(calls.multiDraw[0].count, 4);
+    assert.equal(lastCountsRef(), firstCounts, "multiDrawElementsWEBGL reuses the preallocated Int32Array instance");
+  });
+
+  test("Live2DDrawing keeps different matrix values (x=0 vs x=2) in separate batches", () => {
+    const t0a = { localToWorld: () => translationX(0) };
+    const t0b = { localToWorld: () => translationX(0) };
+    const t2a = { localToWorld: () => translationX(2) };
+    const t2b = { localToWorld: () => translationX(2) };
+    const { drawing, calls } = makeMatrixBatchDrawing([t0a, t0b, t2a, t2b]);
+    Live2DDrawing.drawItems(drawing.items([]), (_it, prev) => ({
+      prev,
+      globals: {},
+      perObject: (t) => ({ unity_ObjectToWorld: t.localToWorld() }),
+    }));
+    assert.equal(calls.multiDraw.length, 2, "two matrix groups produce two multiDraw calls");
+    assert.deepEqual(calls.multiDraw.map((c) => c.count), [2, 2]);
+    assert.deepEqual(calls.appliedWorlds, [0, 2], "each batch applied its own unity_ObjectToWorld translation");
+
+    // Two singleton groups with differing matrices never merge into a multiDraw of 2.
+    const two = makeMatrixBatchDrawing([{ localToWorld: () => translationX(0) }, { localToWorld: () => translationX(2) }]);
+    Live2DDrawing.drawItems(two.drawing.items([]), (_it, prev) => ({
+      prev,
+      globals: {},
+      perObject: (t) => ({ unity_ObjectToWorld: t.localToWorld() }),
+    }));
+    assert.equal(two.calls.multiDraw.length, 0);
+    assert.equal(two.calls.drawElements, 2);
+    assert.deepEqual(two.calls.appliedWorlds, [0, 2]);
+  });
+
+  test("Live2DDrawing snapshots matrices so mutating a shared scratch Float32Array never corrupts batch keys", () => {
+    const scratch = translationX(0);
+    const shared = { localToWorld: () => scratch };
+    const transforms = [{ ...shared }, { ...shared }, { ...shared }];
+    const { drawing, calls } = makeMatrixBatchDrawing(transforms);
+    const items = drawing.items([]);
+    const xsBeforeDraw = [0, 5, 0];
+    let idx = 0;
+    Live2DDrawing.drawItems(items, (_it, prev) => {
+      scratch[12] = xsBeforeDraw[idx++];
+      return { prev, globals: {}, perObject: (t) => ({ unity_ObjectToWorld: t.localToWorld() }) };
+    });
+    assert.equal(calls.multiDraw.length, 0, "x=0 -> x=5 -> x=0 sequence must not merge across different matrix values");
+    assert.equal(calls.drawElements, 3);
+    assert.deepEqual(calls.appliedWorlds, [0, 5, 0]);
+
+    // Without in-place mutation, all three share the same matrix and merge into one batch.
+    scratch[12] = 0;
+    calls.drawElements = 0;
+    calls.appliedWorlds.length = 0;
+    Live2DDrawing.drawItems(items, (_it, prev) => ({ prev, globals: {}, perObject: (t) => ({ unity_ObjectToWorld: t.localToWorld() }) }));
+    assert.equal(calls.multiDraw.length, 1);
+    assert.equal(calls.multiDraw[0].count, 3);
+    assert.equal(calls.drawElements, 0);
   });
 
   test("extractPromptMentionedModels & fallbackCastPlan respect explicitly named characters in order", () => {

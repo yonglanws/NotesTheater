@@ -456,7 +456,12 @@ export class StoryRenderer {
     const globals = { ...this._cameraGlobals(w, h), ...this._lightSheet() };
     // perObject takes the Transform and the layer the renderer is on; the per-object light count is culled by the
     // light's culling mask against that layer. _drawList gives each item its own layer, effect draws pass theirs.
-    const frame = { globals, perObject: (t, layer) => this._perObject(t, layer) };
+    const frame = {
+      globals,
+      perObject: (t, layer) => this._perObject(t, layer),
+      // Same matrix source as _perObject's unity_ObjectToWorld so batching groups by exact uniform matrix value.
+      objectToWorld: (t) => this._world(t),
+    };
     const fr = this.scene.fieldRenderer;
     // main camera
     this.rt.color.bind();

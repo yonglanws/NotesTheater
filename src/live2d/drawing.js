@@ -15,6 +15,14 @@ export const LIT_SHADER = "Live2D Cubism/Lit-URP-ADV-optimize";
 export const MASK_SHADER = "Live2D Cubism/Mask";
 export const MASK_SIZE = 1024;
 
+const eq16 = (a, b) =>
+  a === b ||
+  (!!a && !!b &&
+    a[0] === b[0] && a[1] === b[1] && a[2] === b[2] && a[3] === b[3] &&
+    a[4] === b[4] && a[5] === b[5] && a[6] === b[6] && a[7] === b[7] &&
+    a[8] === b[8] && a[9] === b[9] && a[10] === b[10] && a[11] === b[11] &&
+    a[12] === b[12] && a[13] === b[13] && a[14] === b[14] && a[15] === b[15]);
+
 export class Live2DDrawing {
   // lib: the ShaderLib of the model's shaders (ShaderLib.fromObjects of model.json shaders); model: its model.json
   // (the Cubism mask materials of `resources` and the shader table); assets: the AssetStore of its objects (the
@@ -58,6 +66,9 @@ export class Live2DDrawing {
     this.last = { prog: null, state: null, vao: null };   // what the drawing's last draw set (_drawSlot)
     this.multiDraw = typeof gl.getExtension === "function" ? gl.getExtension("WEBGL_multi_draw") : null;
     this._batch = null;
+    const maxDrawables = Math.max(1, (character.renderers || []).length);
+    this.batchCounts = new Int32Array(maxDrawables);
+    this.batchOffsets = new Int32Array(maxDrawables);
     gl.bindVertexArray(this._vao(null));     // the element buffer is vertex array state: filled on a vertex array of ours
     gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, this.buf.idx);
     gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, idx, gl.STATIC_DRAW);
@@ -154,24 +165,39 @@ export class Live2DDrawing {
     last.prog = prog; last.state = state; last.vao = vao;
   }
 
+  // Grows the preallocated multi_draw count/offset scratch arrays only when a batch outgrows capacity.
+  _ensureBatchCapacity(needed) {
+    if (this.batchCounts && this.batchCounts.length >= needed && this.batchOffsets && this.batchOffsets.length >= needed) return;
+    const cap = Math.max(16, needed, this.batchCounts ? this.batchCounts.length * 2 : 0);
+    const counts = new Int32Array(cap), offsets = new Int32Array(cap);
+    if (this._batch) {
+      counts.set(this.batchCounts.subarray(0, this._batch.n));
+      offsets.set(this.batchOffsets.subarray(0, this._batch.n));
+      this._batch.counts = counts;
+      this._batch.offsets = offsets;
+    }
+    this.batchCounts = counts;
+    this.batchOffsets = offsets;
+  }
+
   // Flushes any consecutive drawables queued for WEBGL_multi_draw when the state key matches.
   _flushBatch() {
     const b = this._batch;
-    if (!b || !b.counts.length) return;
+    if (!b || !b.n) return;
     this._batch = null;
     const gl = this.gl;
-    if (b.counts.length === 1 || !this.multiDraw) {
-      for (let i = 0; i < b.counts.length; i++) {
+    if (b.n === 1 || !this.multiDraw) {
+      for (let i = 0; i < b.n; i++) {
         gl.drawElements(gl.TRIANGLES, b.counts[i], this.indexType, b.offsets[i]);
       }
       return;
     }
     this.multiDraw.multiDrawElementsWEBGL(
       gl.TRIANGLES,
-      new Int32Array(b.counts), 0,
+      b.counts, 0,
       this.indexType,
-      new Int32Array(b.offsets), 0,
-      b.counts.length,
+      b.offsets, 0,
+      b.n,
     );
   }
 
@@ -271,7 +297,14 @@ export class Live2DDrawing {
       const eq4 = (a, b) =>
         a === b ||
         (!!a && !!b && a[0] === b[0] && a[1] === b[1] && a[2] === b[2] && a[3] === b[3]);
+      // unity_ObjectToWorld is a shared uniform per multiDrawElementsWEBGL call: group by matrix value, never drop it.
+      const rawM = typeof frame.objectToWorld === "function"
+        ? frame.objectToWorld(r.transform)
+        : (typeof r.transform?.localToWorld === "function" ? r.transform.localToWorld() : null);
+      const M = rawM && rawM.length >= 16 ? rawM : null;
+      const layer = frame.layer;
       const b = this._batch;
+      const sameWorld = b && (M && b.matWorld ? eq16(b.matWorld, M) : b.transform === r.transform);
       if (
         cont &&
         b &&
@@ -279,15 +312,18 @@ export class Live2DDrawing {
         b.state === state &&
         b.mat === mat &&
         b.tex === tex &&
-        b.transform === r.transform &&
+        sameWorld &&
+        b.layer === layer &&
         b.lightingEnabled === r.lightingEnabled &&
         eq4(b.mc, mc) &&
         eq4(b.sc, sc) &&
         eq4(b.mt, mt) &&
         eq4(b.mf, mf)
       ) {
-        b.counts.push(s.count);
-        b.offsets.push(s.first * this.indexSize);
+        this._ensureBatchCapacity(b.n + 1);
+        b.counts[b.n] = s.count;
+        b.offsets[b.n] = s.first * this.indexSize;
+        b.n++;
         return;
       }
       this._flushBatch();
@@ -298,19 +334,31 @@ export class Live2DDrawing {
       if (!(cont && this.last.state === state)) applyState(gl, state);
       if (!(cont && this.last.vao === vao)) gl.bindVertexArray(vao);
       this.last.prog = prog; this.last.state = state; this.last.vao = vao;
+      this._ensureBatchCapacity(1);
+      // Snapshot into an owned Float32Array: localToWorld()/objectToWorld may return a shared mutable scratch.
+      let matWorld = null;
+      if (M) {
+        matWorld = new Float32Array(16);
+        for (let i = 0; i < 16; i++) matWorld[i] = M[i];
+      }
+      this.batchCounts[0] = s.count;
+      this.batchOffsets[0] = s.first * this.indexSize;
       this._batch = {
         prog,
         state,
         mat,
         tex,
         transform: r.transform,
+        matWorld,
+        layer,
         lightingEnabled: r.lightingEnabled,
         mc,
         sc,
         mt,
         mf,
-        counts: [s.count],
-        offsets: [s.first * this.indexSize],
+        counts: this.batchCounts,
+        offsets: this.batchOffsets,
+        n: 1,
       };
       return;
     }
