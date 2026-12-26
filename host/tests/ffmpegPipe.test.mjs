@@ -13,6 +13,16 @@ import { quietLogger, sineWav, tmpDir } from "./helpers.mjs";
 
 configureFfmpeg();
 
+test("browser WebCodecs fallback logs and host startup banner describe actual product/pipes", () => {
+  const pageSrc = fs.readFileSync(new URL("../render/page.js", import.meta.url), "utf8");
+  assert.ok(!pageSrc.includes("keeping image2pipe"));
+  assert.ok(!pageSrc.includes("falling back to image2pipe"));
+  assert.ok(pageSrc.includes("falling back to non-WebCodecs frame pipe (rust-ws-pipe / raw-http-pipe / JPEG pipe)"));
+  const mainSrc = fs.readFileSync(new URL("../main.js", import.meta.url), "utf8");
+  assert.ok(mainSrc.includes("notes-theater host starting in ${ROOT}"));
+  assert.ok(!mainSrc.includes("ournotes host starting"));
+});
+
 // Minimal valid 64x64 JPEG frame generated once via ffmpeg for pipe tests.
 let sampleJpeg = null;
 const getSampleJpeg = async () => {

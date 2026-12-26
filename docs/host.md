@@ -394,7 +394,7 @@ curl -sS -X POST http://127.0.0.1:9881/api/v1/script/check \
 | `llm.voiceDirection` | 配音导演开关（默认 `true`，无 env）：为台词分配行级 `emotion` / `ttsCaption` / `ttsSpeed` / `specialScene` 等；`false` 时跳过配音导演阶段。注意：staged 的 `validateAndFixStory(fix: true)` 在校验循环里无论配音导演成功/开启与否都会跑 |
 | `llm.rag.*` | 自适应语义检索（默认 `qwen3-embedding-8b` + `qwen3-reranker-8b` 双阶段 RRF 重排 + 词法降级，索引官方剧情、演出分镜范例与内置人设；`rag.apiKeyEnv` 为空时继承 LLM key） |
 | `llm.directorPlan` | 仅 `single`：先让 AI 写分镜计划再写完整剧本（默认 `false`，无 env） |
-| `llm.translateForTts` | TTS 前把非目标语言台词翻译到目标语言的开关（默认 `true`，env: `OURNOTES_LLM_TRANSLATE`）。**在 `llm` 节下**（`tts.translateForTts` 不是合法 YAML 键，会报 unknown setting；代码部分日志提示写 `tts.translateForTts` 是字符串残留） |
+| `llm.translateForTts` | TTS 前把非目标语言台词翻译到目标语言的开关（默认 `true`，env: `OURNOTES_LLM_TRANSLATE`）。**在 `llm` 节下**（`tts.translateForTts` 不是合法 YAML 键，会报 unknown setting；日志提示也已统一为 `llm.translateForTts`） |
 | `llm.reasoningEffort` | 全局思考强度（默认 `""` 不传）：config 只接受 `minimal`/`low`/`medium`/`high`（`max` 会被 warning 清空），env `OURNOTES_LLM_REASONING_EFFORT`。阶段级 `stageModels.*.reasoningEffort` 额外允许 `"max"`，优先级与抑制方法见下节 |
 | `llm.*` | OpenAI 兼容端点（`baseUrl` 默认 `https://api.openai.com/v1`）、模型（`model` 默认 `gpt-4.1-mini`；`LLMClient.available` 要求 `llm.enabled && llm.model` 非空，即使配了 `stageModels` 也不能省掉全局 `model`）；`apiKeyEnv` 只给环境变量名（默认 `OURNOTES_LLM_API_KEY`，可用 env `OURNOTES_LLM_API_KEY_ENV` 改这个变量名） |
 | `tts.defaultVoice` | 没有单独音色的角色使用的参考音频：`refAudioPath` / `promptText` / `promptLang` |
@@ -594,7 +594,7 @@ chain = dedupeNonEmpty([
    - **捕获模式选择（`probeWebCodecs` + `createCapturePipeline`）与回退链**：
      - `captureMode: pipe` 或设置了非空 `video.watermark` → `useWebCodecs = false`（带水印时也不会走 Rust WS 或 HTTP raw 快路径，直接走 `createPipeCapture` JPEG 管道加印水印）。
      - `captureMode: auto` 下，若 GL renderer 是软件渲染（`swiftshader`/`llvmpipe`/`softpipe`），或 `isLinux && (!gpu || /nvidia/i.test(glRenderer))`，直接跳过 WebCodecs；其余探测 `VideoEncoder` `prefer-hardware` 支持（HEVC 先试 `hvc1`/`hev1` 再回退 AVC，H.264 试 `avc1` high/main/baseline；码率 `max(1.5Mbps, round(w*h*fps*0.18))`；2 帧 warmup + flush + 5 帧计时，`latencyMode: "realtime"`），要求无错误且出满 5 个 chunk，**且 5 帧耗时 `<= 250 ms`**（超了直接返回 false，不换其它 codec 再试）。
-     - `captureMode: webcodecs`（显式指定）跳过 `auto` 的软件/Linux/NVIDIA 预筛与 250 ms 时限，但仍要求 `prefer-hardware` 支持且能出满 5 个 chunk，否则打 warn（部分旧 warn 文案仍写 `image2pipe` 字样，实际回退到原始帧/JPEG 管道链）并设 `useWebCodecs = false`。
+     - `captureMode: webcodecs`（显式指定）跳过 `auto` 的软件/Linux/NVIDIA 预筛与 250 ms 时限，但仍要求 `prefer-hardware` 支持且能出满 5 个 chunk，否则打 warn（文案说明回退到非 WebCodecs 帧管道 `rust-ws-pipe` / `raw-http-pipe` / JPEG `pipe`）并设 `useWebCodecs = false`。
      - `createCapturePipeline` 实际回退顺序：
        1. `probe.useWebCodecs` → 尝试 `createWebCodecsCapture`（内部用 I420 `GpuYuv420Converter` 池，`maxSinglePoolSize: 5`；背压用编码器 `dequeue` 事件 + 16 ms 超时兜底；产物为直出 MP4 chunk 经 `StreamingMp4Muxer` 或在 `useRustExporter` 开启时经 WS `KIND_WRITE_FILE_AT` 写入 Rust `File` sink；抛错则 warn 落下一级）；
        2. `video.useRustExporter !== false && !watermark && pipeVideoFile` → 尝试 `createRustWsPipeCapture`（失败 catch warn 落下一级）；

@@ -392,7 +392,7 @@ japaneseLine            = hasKana(synthText) || ((speaksJapanese || !!line.ttsTe
 1. **只要规范化后的句子还带假名（`hasKana` 为真）**，无论 `from` 是什么、翻译有没有成功，都会直接送 Irodori 合成。
 2. **无假名的纯汉字句**（如日文「了解」「大丈夫」或中文汉字句）能不能送，取决于 `(speaksJapanese || !!line.ttsText)`：日文剧本（`from === "ja"`）、翻译被标记为成功（`translated === true`）、或者该行显式写了 `ttsText` 时，纯汉字句**会**送合成（Irodori 能读日文汉字词）；只有中文原文既无假名又无 `ttsText` 且未标记翻译时才不会进这里。
 3. **已知翻译失败漏洞**：`synthesizeStory` 在调用 `translateLines` 返回后**无条件执行 `translated = true`**，不检查 `translateLines` 到底是真的翻译成功还是失败返回了原文！因此非日文剧本里，一句翻译失败返回的中文原文即使没有假名，只要含汉字（`isJapaneseSpeechText` 为真），也会因 `speaksJapanese` 为真而被送进 Irodori 用日文硬读中文汉字。真正能被非日文分支拦下跳过的，主要是翻译失败后返回的**既无假名又无 CJK 汉字**的文本（如纯英文/拉丁字母句、纯 ASCII 句）——纯标点句早在前面就被转成拟声提示送出去了。
-4. 不满足 `japaneseLine` 的行：`tts.required: true` 时在 per-line try/catch 之外直接抛 `TTSError("Irodori reads Japanese only...")` 终止整个任务；`false` 时 `nonJapaneseLines++`、加入 `nonJapaneseSpeakers`、打 warn 日志并静音跳过。注意该 warn 日志字符串里提示用户“enable `tts.translateForTts`”是**代码里的字符串笔误**（真实 YAML 键是 `llm.translateForTts`）。
+4. 不满足 `japaneseLine` 的行：`tts.required: true` 时在 per-line try/catch 之外直接抛 `TTSError("Irodori reads Japanese only...")` 终止整个任务；`false` 时 `nonJapaneseLines++`、加入 `nonJapaneseSpeakers`、打 warn 日志并静音跳过。该 warn 日志也会提示 `enable llm.translateForTts`（与真实 YAML 键 `llm.translateForTts` 一致）。
 
 ## 6. 检查与试音
 

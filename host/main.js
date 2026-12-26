@@ -33,7 +33,7 @@ const main = async () => {
     return;
   }
 
-  logger.info(`ournotes host starting in ${ROOT}`);
+  logger.info(`notes-theater host starting in ${ROOT}`);
   logger.info(`config: ${config.configFile || "built-in defaults (no config.yaml)"}`);
   for (const issue of config.issues.warnings) logger.warn(`config: ${issue.path}: ${issue.message}`);
   for (const issue of config.issues.errors) logger.error(`config: ${issue.path}: ${issue.message}`);

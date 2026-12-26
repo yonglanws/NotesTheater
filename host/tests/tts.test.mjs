@@ -246,6 +246,30 @@ test("thought and ignoreLipSync beats send zero TTS HTTP requests and report int
   }
 });
 
+test("Irodori non-Japanese skip warning names llm.translateForTts (not tts.translateForTts)", async () => {
+  const warns = [];
+  const logger = { ...quietLogger(), warn: (m) => warns.push(String(m)) };
+  let synthCalls = 0;
+  const config = {
+    enabled: true, provider: "irodori", textLang: "ja", retries: 0, concurrency: 1,
+    translateForTts: false, defaultVoice: { refAudioPath: "/default.wav" },
+  };
+  const script = {
+    language: "zh",
+    cast: [{ id: "a", model: "m_a", name: "灯" }],
+    beats: [{ kind: "say", index: 0, speaker: "a", text: "Hello world, English only" }],
+  };
+  const voices = await synthesizeStory({
+    script, catalog: { language: "zh", models: [] }, config, client: { synthesize: async () => { synthCalls++; } },
+    voiceBook: new VoiceBook(config), logger,
+  });
+  assert.equal(synthCalls, 0);
+  assert.equal(voices.report.nonJapaneseLines, 1);
+  assert.equal(warns.length, 1, `expected one nonJapanese warn, got: ${JSON.stringify(warns)}`);
+  assert.ok(warns[0].includes("llm.translateForTts"), warns[0]);
+  assert.ok(!warns[0].includes("tts.translateForTts"), warns[0]);
+});
+
 test("a voice with GPT/SoVITS weights switches them through the server before TTS", async () => {
   const dir = tmpDir();
   const src = path.join(dir, "src.wav");

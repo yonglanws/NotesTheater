@@ -831,7 +831,7 @@ export const synthesizeStory = async ({ script, catalog, config, client, voiceBo
       report.nonJapaneseLines++;
       nonJapaneseSpeakers.add(line.speakerName);
       logger.warn?.(`TTS: Irodori reads Japanese only; ${line.speakerName} line ${line.beat} has no Japanese text ` +
-        "and is silent (enable tts.translateForTts or write the story in Japanese)");
+        "and is silent (enable llm.translateForTts or write the story in Japanese)");
     } else if (!hasVoiceReference(voice)) {
       if (config.required)
         throw new TTSError(`no reference audio for ${line.speakerName}: set tts.defaultVoice or add a voice entry`);

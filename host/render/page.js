@@ -531,7 +531,8 @@ const probeWebCodecs = async ({ width, height, fps, captureMode, videoCodec = "h
       enc.close();
       if (err || chunks < 5) continue;
       if (mode === "auto" && elapsed > 250) {
-        console.log(`WebCodecs probe too slow (${elapsed.toFixed(1)} ms for 5 frames); keeping image2pipe`);
+        console.log(`WebCodecs probe too slow (${elapsed.toFixed(1)} ms for 5 frames); ` +
+          "falling back to non-WebCodecs frame pipe (rust-ws-pipe / raw-http-pipe / JPEG pipe)");
         return { useWebCodecs: false };
       }
       const codecFamily = codec.startsWith("hvc") || codec.startsWith("hev") ? "hevc" : "avc";
@@ -545,7 +546,8 @@ const probeWebCodecs = async ({ width, height, fps, captureMode, videoCodec = "h
     } catch { /* try next codec */ }
   }
   if (mode === "webcodecs") {
-    console.warn("video.captureMode=webcodecs requested, but hardware VideoEncoder is unavailable; falling back to image2pipe");
+    console.warn("video.captureMode=webcodecs requested, but hardware VideoEncoder is unavailable; " +
+      "falling back to non-WebCodecs frame pipe (rust-ws-pipe / raw-http-pipe / JPEG pipe)");
   }
   return { useWebCodecs: false };
 };
