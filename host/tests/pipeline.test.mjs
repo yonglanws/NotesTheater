@@ -210,12 +210,74 @@ test("an AI job persists diagnostics without changing the public result fields",
                                   renderer, logger: quietLogger() });
   const result = await pipeline.run({ prompt: "写一场对话" }, { signal: null, jobId: "task-ai", progress: () => {} });
   assert.equal(result.success, true);
-  assert.deepEqual(result.diagnostics, { stages: null, plan: null, dialogue: null, usage: null });
+  assert.deepEqual(result.diagnostics, {
+    stages: null, plan: null, dialogue: null, usage: null,
+    timeline: [], motionTrace: [],
+  });
   assert.equal(result.story.title, "T");
   const saved = JSON.parse(fs.readFileSync(result.storyPath, "utf8"));
   assert.deepEqual(saved.diagnostics, result.diagnostics);
   assert.equal(saved.script.title, "T");
   assert.equal(saved.tts.voiced, 0);
+});
+
+test("pipeline merges page motionTrace and timeline into non-null diagnostics for script and AI paths", async () => {
+  const traceEvents = [
+    { seq: 1, t: 0.2, actorId: "a", channel: "body", event: "play", name: "mtn_idle01_C", storySnippetIndex: 0 },
+    { seq: 2, t: 1.5, actorId: "a", channel: "facial", event: "play", name: "exp_smile01", storySnippetIndex: 1 },
+  ];
+  const timelineRows = [{ i: 1, cmd: "Talk", seconds: 0, storySeconds: 0.2 }];
+
+  // 1. Handwritten req.script path: previously diagnostics was null/omitted -> now { timeline, motionTrace } object.
+  const outDir1 = tmpDir();
+  const pipe1 = new Pipeline({
+    config: configFor(outDir1), catalog: stubCatalog(), llm: null, tts: null,
+    renderer: {
+      async render() {
+        const file = path.join(outDir1, "script-motion.mp4");
+        fs.writeFileSync(file, "video");
+        return {
+          output: file, duration: 1, audio: null, pageErrors: [],
+          report: { frames: 30, ended: true, timeline: timelineRows, motionTrace: traceEvents, traceTruncated: false },
+        };
+      },
+    },
+    logger: quietLogger(),
+  });
+  const res1 = await pipe1.run({ script: SCRIPT }, { signal: null, jobId: "script-motion", progress: () => {} });
+  assert.ok(res1.diagnostics && typeof res1.diagnostics === "object", "req.script result.diagnostics is a non-null object");
+  assert.deepEqual(res1.diagnostics.motionTrace, traceEvents);
+  assert.deepEqual(res1.diagnostics.timeline, timelineRows);
+  assert.equal("traceTruncated" in res1.diagnostics, false);
+  const saved1 = JSON.parse(fs.readFileSync(res1.storyPath, "utf8"));
+  assert.deepEqual(saved1.diagnostics, res1.diagnostics);
+  assert.deepEqual(saved1.diagnostics.motionTrace, traceEvents);
+
+  // 2. AI path: keeps existing stages/plan/dialogue/usage fields intact and adds motionTrace + traceTruncated.
+  const outDir2 = tmpDir();
+  const doc = { ...SCRIPT, beats: [...SCRIPT.beats, { say: "a", text: "今天也练习吧。" }] };
+  const llm = { available: true, async json() { return { content: JSON.stringify(doc) }; } };
+  const pipe2 = new Pipeline({
+    config: configFor(outDir2), catalog: stubCatalog(), llm, tts: null,
+    renderer: {
+      async render() {
+        const file = path.join(outDir2, "ai-motion.mp4");
+        fs.writeFileSync(file, "video");
+        return {
+          output: file, duration: 1, audio: null, pageErrors: [],
+          report: { frames: 30, ended: true, timeline: timelineRows, motionTrace: traceEvents, traceTruncated: true },
+        };
+      },
+    },
+    logger: quietLogger(),
+  });
+  const res2 = await pipe2.run({ prompt: "写一场对话" }, { signal: null, jobId: "ai-motion", progress: () => {} });
+  assert.deepEqual(res2.diagnostics, {
+    stages: null, plan: null, dialogue: null, usage: null,
+    timeline: timelineRows, motionTrace: traceEvents, traceTruncated: true,
+  });
+  const saved2 = JSON.parse(fs.readFileSync(res2.storyPath, "utf8"));
+  assert.deepEqual(saved2.diagnostics, res2.diagnostics);
 });
 
 test("the AI stage can return a script without rendering", async () => {

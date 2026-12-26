@@ -283,6 +283,8 @@ curl -sS -X POST http://127.0.0.1:9881/api/v1/generate \
 }
 ```
 
+`diagnostics`（同步结果与 `<jobId>.story.json` 内均为非 `null` 对象）除 AI 链路的 `stages`/`plan`/`dialogue`/`usage`/`actingReport` 外，统一包含页面报告的 `timeline` 与 `motionTrace`（截断时另带 `traceTruncated: true`）；手写 `req.script` 路径同样带 `{ timeline, motionTrace }`。`motionTrace` 为 `{ seq, t, actorId, channel: "body"|"facial", event: "play"|"end"|"skip", name, storySnippetIndex, reason? }` 数组：`t` 是剧情虚拟时钟 `loop.time`（与 `timeline[].storySeconds` 同基准，非墙钟），`storySnippetIndex` 为当前 Talk 的 0 基行号（首行 Talk 前为 `null`），`seq` 从 1 严格递增；默认最多收集 20000 条（`session` 构造参数 `motionTraceMaxEvents` 可调）。渲染内部页报告字段为 `motionTrace`（数组）与 `traceTruncated`（布尔）。
+
 ### 异步任务（推荐给机器人）
 
 ```sh

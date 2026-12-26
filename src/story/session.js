@@ -15,6 +15,7 @@ import { STORY_LANGUAGES, advViewport, storyLines, storyStart } from "./params.j
 import { speakerName } from "./commands/talk.js";
 import { StoryRenderer } from "./renderer.js";
 import { SilentAudio } from "./silent-audio.js";
+import { attachMotionTrace, detachMotionTrace } from "./motionTrace.js";
 import { SimpleStorySession } from "./simple/session.js";
 import { StoryData } from "./data.js";
 import { StoryScene } from "./scene.js";
@@ -60,6 +61,7 @@ export class StorySession {
     this.gl = null; this.assets = null; this.loop = null; this.core = null; this.ui = null; this.audio = null;
     this.renderer = null; this.error = null; this.ended = false; this.endReason = null;
     this.speaker = ""; this.text = "";
+    this.motionTrace = null; this._motionTraceHandle = null;
     this._stepping = null; this._draw = true; this._gl = null; this._started = null; this._dialogVideo = false;
   }
 
@@ -226,6 +228,8 @@ export class StorySession {
       onSpeed: (rate) => setStoryFeaturesSpeed(ctx, rate),
     });
     core.lineIndex = line - 1;
+    // Attach before warmup/autoplay so every playback motion from row 0 is recorded on the virtual loop clock.
+    attachMotionTrace(this, { maxEvents: opts.motionTraceMaxEvents });
     if (opts.voice === false || (!hasSounds && !opts.audio)) core.session.withVoice = false;
     sc.session = core.session;
     // AdvStage.Init: the stages' particle groups (before the features load, so that their materials load too)
@@ -424,6 +428,7 @@ export class StorySession {
         disposeStoryFeatures(this.ctx);
       } catch (_) { /* partly installed */ }
     }
+    detachMotionTrace(this); // stops recording; session.motionTrace.snapshot() remains readable afterwards
     if (this.characters) for (const ch of this.characters.values()) ch.release();
     if (this.ui) { try { this.ui.dispose(); } catch (_) { /* partly loaded */ } }
     if (this.gl) {

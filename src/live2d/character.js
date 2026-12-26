@@ -147,6 +147,8 @@ export class Live2DCharacter {
     this.motionSpeed = 1; this.isAutoEyeBlinking = true; this.isCurrentMotionDefault = false;
     // the viewer's motion notifications: onMotion("start", {name, loop}) / onMotion("end", {name}) (_motionEvent)
     this.onMotion = null;
+    // independent read-only diagnostic listener fan-out (motionTrace): never reuses or replaces `onMotion`
+    this._traceListeners = new Set();
     this.lightingEnabled = false; this.disableLightingForMultiply = false; this.postCompositeBrightness = false;
     this.brightness = 1;
     this.maskEnabled = true;
@@ -481,7 +483,10 @@ export class Live2DCharacter {
   // Live2DCharacter.PlayMotion (a request while paused is kept and played by Resume)
   _charPlayMotion(name, fade) {
     const clip = this.clips.get(name);
-    if (!clip || !this.showing) return;
+    if (!clip || !this.showing) {
+      if (name && !clip) this._emitMotionTrace({ channel: "body", event: "skip", name, reason: "not found" });
+      return;
+    }
     if (this.pausing) { this.pending.motion = { name, fade }; return; }
     if (this.angle.override && this.angle.additive) this._restoreAdditiveOverrideAngles();
     this._playAnimation(clip, fade);
@@ -506,9 +511,28 @@ export class Live2DCharacter {
   // or the end of its fade-out under a newer motion). `loop`: it is replayed when it ends (LoopMotion, or the default
   // motion, which HandlingLoopMotion replays).
   _motionEvent(type, name) {
+    this._emitMotionTrace(type === "start"
+      ? { channel: "body", event: "play", name }
+      : { channel: "body", event: "end", name });
     if (!this.onMotion) return;
     if (type === "start") this.onMotion(type, { name, loop: name === this.defaultMotionName || this.ctl.loopMotion });
     else this.onMotion(type, { name });
+  }
+
+  // Read-only fan-out for diagnostics (motionTrace); leaves the single-slot `onMotion` callback untouched.
+  addMotionTraceListener(fn) {
+    if (typeof fn !== "function") return;
+    if (!this._traceListeners) this._traceListeners = new Set();
+    this._traceListeners.add(fn);
+  }
+
+  removeMotionTraceListener(fn) { this._traceListeners?.delete(fn); }
+
+  _emitMotionTrace(entry) {
+    if (!this._traceListeners || !this._traceListeners.size) return;
+    for (const fn of [...this._traceListeners]) {
+      try { fn(entry); } catch { /* a trace listener must never disturb the motion state machine */ }
+    }
   }
 
   // CubismMotionLayer.Update: motion end (Time.time > EndTime) -> Live2DCharacter.OnPlayMotionFinished
@@ -656,11 +680,15 @@ export class Live2DCharacter {
   // Live2DCharacter.PlayExpression (a request while paused is kept and played by Resume)
   _charPlayExpression(name, fade) {
     const idx = this.expressionIndex.get(name);
-    if (idx === undefined || !this.showing) return;
+    if (idx === undefined || !this.showing) {
+      if (name && idx === undefined) this._emitMotionTrace({ channel: "facial", event: "skip", name, reason: "not found" });
+      return;
+    }
     if (this.pausing) { this.pending.expression = { name, fade }; return; }
     this._resetExpressionParameters();
     this.expr.fadeIn = fade;
     this.expr.current = idx;
+    this._emitMotionTrace({ channel: "facial", event: "play", name });
   }
 
   // ------------------------------------------------------------------------------------------------ blink, breath

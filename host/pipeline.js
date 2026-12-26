@@ -500,6 +500,15 @@ export class Pipeline {
         this.logger.warn?.(trunc.message);
         warnings.push(trunc.message);
       }
+      // Merge render diagnostics into a single non-null object shared by result and <jobId>.story.json:
+      // preserves all AI fields (stages/plan/dialogue/usage/actingReport/...) and gives handwritten req.script a
+      // base { timeline, motionTrace } object instead of leaving diagnostics null/omitted.
+      diagnostics = {
+        ...(diagnostics || {}),
+        timeline: Array.isArray(render.report?.timeline) ? render.report.timeline : [],
+        motionTrace: Array.isArray(render.report?.motionTrace) ? render.report.motionTrace : [],
+        ...(render.report?.traceTruncated ? { traceTruncated: true } : {}),
+      };
       progress("writing_output", 0.99, "写入剧本与结果");
       const storyFile = path.join(this.config.paths.output, `${jobId}.story.json`);
       fs.writeFileSync(storyFile, JSON.stringify({

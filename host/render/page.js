@@ -6,6 +6,7 @@ import { StoryData } from "/src/story/data.js";
 import { MISSING_CUE } from "/src/engine/audio.js";
 import { RecordingAudio } from "./recording-audio.js";
 import { StorySession } from "/src/story/session.js";
+import { attachMotionTrace } from "/src/story/motionTrace.js";
 import { applyRenderSessionPatches } from "./sitePatches.js";
 import { postWithRetry } from "/host/render/fetchRetry.js";
 import { GpuYuv420Converter, fastYield } from "/host/render/gpuYuv420.js";
@@ -1019,6 +1020,7 @@ const runSmoke = async (job) => {
   await capture.finish();
   return { frames: count, fps, width, height, ended: true, storySeconds: count / fps, events: [], cues: {}, lines: [],
            maxDurationSec: Math.round((count / fps) * 1000) / 1000, truncatedByMaxFrames: false,
+           motionTrace: [], traceTruncated: false,
            captureMode: capture.mode, seconds: Math.round((performance.now() - t0) / 100) / 10 };
 };
 
@@ -1225,6 +1227,8 @@ export const run = async (job, warmState = null) => {
                                 speaker: e.speaker, text: e.text }),
   });
   sessionRef = s;
+  // N's StorySession already attached its collector in its constructor; site-engine sessions attach here (idempotent).
+  const motionTraceCollector = s.motionTrace && typeof s.motionTrace.snapshot === "function" ? s.motionTrace : attachMotionTrace(s);
   if (!siteEngine && s.core?.session) s.core.session.lipSyncTracks = job.lipSyncTracks || null;
   sitePatchSession = applyRenderSessionPatches(s, {
     siteEngine,
@@ -1306,9 +1310,12 @@ export const run = async (job, warmState = null) => {
     }
   }
   const seconds = Math.round((performance.now() - t0) / 100) / 10;
+  // motionTrace `t` is raw story virtual clock (loop.time), matching timeline[].storySeconds and lines[].storyTime (not shifted by videoStart).
+  const traceSnap = motionTraceCollector?.snapshot?.() || { events: [], truncated: false };
   console.log(`job ${job.jobId}: ${frames} frames, ${ended ? "ended" : "stopped at the limit"}, ${events.length} audio events`);
   return { frames, fps: outFps, width, height, ended, storySeconds: Math.round(storySeconds * 1000) / 1000,
            maxFrames, maxDurationSec, truncatedByMaxFrames: !ended && frames >= maxFrames,
+           motionTrace: traceSnap.events, traceTruncated: traceSnap.truncated,
            videoStart: Math.round(start * 1000) / 1000, events, cues, lines, timeline,
            captureMode: capture.mode, gpuYuv: !!capture.gpuYuv, videoCodec: capture.videoCodec || videoCodec,
            seconds };
