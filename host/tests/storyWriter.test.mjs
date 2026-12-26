@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { buildQuickCastMessages, buildStoryMessages, EXPRESSION_NOTES, expressionListFor } from "../ai/prompt.js";
 import { parseScript } from "../../scripts/lib/story-author/script.js";
-import { generateScript, prepareScript } from "../ai/storyWriter.js";
+import { generateScript, prepareScript, runLocalFixPasses, StoryWriterError } from "../ai/storyWriter.js";
 import { LLMError } from "../ai/llm.js";
 import { directionBudgetFor } from "../ai/official-targets.js";
 import {
@@ -1885,4 +1885,236 @@ test("staged and single prompts carry the original request, motif anchors, Our N
   assert.match(singleText, /## 官方剧情与设定参考/);
   assert.match(singleText, /严禁照抄原句或复述原事件/);
   assert.ok(singleText.includes(prompt));
+});
+
+const makeDraft = (mutate) => {
+  const d = {
+    format: "ournotes.story-script/1", base: "stories/1.json", language: "zh-Hans", title: "测试",
+    cast: { a: { model: "m_a", name: "灯" }, b: { model: "m_b", name: "爽世" } },
+    beats: [
+      { scene: "stage_a", location: "教室", camera: "middle", positions: { a: "left", b: "right" } },
+      { say: "a", text: "今天也一起练习吧。" },
+      { say: "b", text: "嗯。" },
+      { narrate: "窗外的雨声很轻。" },
+    ],
+  };
+  mutate(d);
+  return d;
+};
+
+test("single repair loop: partial local fix still sends current draft and remaining problems via REPAIR_HINT to LLM", async () => {
+  const seen = [];
+  const llm = {
+    available: true,
+    async json(messages) {
+      seen.push(messages.map((m) => ({ role: m.role, content: m.content })));
+      const answer = seen.length === 1
+        ? makeDraft((d) => { d.beats[1].motion = "mtn_smiel01"; d.beats[1].focus = "zzzzqqq"; })
+        : makeDraft(() => {});
+      return { content: JSON.stringify(answer) };
+    },
+  };
+  const out = await generateScript({
+    llm, catalog: CATALOG, request: { prompt: "放学后", language: "zh-Hans" },
+    config: { ...CONFIG, llm: { ...CONFIG.llm, repairRounds: 2 } }, logger: quietLogger(),
+  });
+  assert.equal(seen.length, 2, "remaining unfixable problem triggers exactly one LLM repair call");
+  const lastMsg = seen[1].at(-1);
+  assert.equal(lastMsg.role, "user");
+  assert.match(lastMsg.content, /上一次输出的剧本没有通过校验/, "last user message carries REPAIR_HINT, not a blind retry");
+  assert.match(lastMsg.content, /unknownFocus/);
+  assert.match(lastMsg.content, /zzzzqqq/);
+  assert.doesNotMatch(lastMsg.content, /mtn_smiel01|unknownMotion/, "already locally-fixed motion problem is absent from remaining hint");
+  const prevAssistant = seen[1].at(-2);
+  assert.equal(prevAssistant.role, "assistant");
+  assert.match(prevAssistant.content, /mtn_smile01/, "LLM sees current locally-fixed draft, not stale original answer");
+  assert.doesNotMatch(prevAssistant.content, /mtn_smiel01/);
+  assert.ok(out.script);
+});
+
+test("single repair loop: local fixes that clean all problems return success with zero extra LLM rounds, even on last round", async () => {
+  // Only locally-fixable motion typo on round 0 -> returns immediately after 1 LLM call.
+  let calls0 = 0;
+  const llm0 = {
+    available: true,
+    async json() {
+      calls0++;
+      return { content: JSON.stringify(makeDraft((d) => { d.beats[1].motion = "mtn_smiel01"; })) };
+    },
+  };
+  const out0 = await generateScript({
+    llm: llm0, catalog: CATALOG, request: { prompt: "放学后", language: "zh-Hans" },
+    config: { ...CONFIG, llm: { ...CONFIG.llm, repairRounds: 2 } }, logger: quietLogger(),
+  });
+  assert.ok(out0.script);
+  assert.equal(calls0, 1, "no extra LLM repair call consumed when local fix clears all problems");
+
+  // repairRounds = 1: round 0 has only an unfixable error, last round (round 1) returns a locally-fixable draft.
+  // Previously `continue` on round === rounds skipped success return and threw StoryWriterError with stale problems.
+  let calls1 = 0;
+  const llm1 = {
+    available: true,
+    async json() {
+      calls1++;
+      const d = calls1 === 1
+        ? makeDraft((doc) => { doc.beats[1].focus = "zzzzqqq"; })
+        : makeDraft((doc) => { doc.beats[1].motion = "mtn_smiel01"; });
+      return { content: JSON.stringify(d) };
+    },
+  };
+  const out1 = await generateScript({
+    llm: llm1, catalog: CATALOG, request: { prompt: "放学后", language: "zh-Hans" },
+    config: { ...CONFIG, llm: { ...CONFIG.llm, repairRounds: 1 } }, logger: quietLogger(),
+  });
+  assert.ok(out1.script);
+  assert.equal(calls1, 2, "last-round local fix succeeds without requesting round 2 LLM");
+
+  // When rounds are genuinely exhausted with remaining problems, StoryWriterError.details holds FRESH problems only.
+  const llmExhausted = {
+    available: true,
+    async json() {
+      return { content: JSON.stringify(makeDraft((d) => { d.beats[1].motion = "mtn_smiel01"; d.beats[1].focus = "zzzzqqq"; })) };
+    },
+  };
+  await assert.rejects(
+    () => generateScript({
+      llm: llmExhausted, catalog: CATALOG, request: { prompt: "放学后", language: "zh-Hans" },
+      config: { ...CONFIG, llm: { ...CONFIG.llm, repairRounds: 0 } }, logger: quietLogger(),
+    }),
+    (e) => {
+      assert.ok(e instanceof StoryWriterError);
+      assert.deepEqual(e.details.map((p) => p.code), ["unknownFocus"], "details never report already-locally-fixed motion error");
+      return true;
+    },
+  );
+});
+
+test("runLocalFixPasses bounds oscillating rules at 12 local passes and re-evaluates mixed fixes immediately", () => {
+  const oscillatingProblem = { path: "/beats/0", code: "osc", message: "oscillate", fix: [{ op: "replace", path: "/beats/0/x", value: 1 }] };
+  let applyCalls = 0;
+  const applyFixesFn = (d) => {
+    applyCalls++;
+    return { script: { ...d, x: !d.x }, applied: [{ path: "/beats/0", code: "osc" }] };
+  };
+  const evaluateDoc = (d) => ({
+    problems: [{ ...oscillatingProblem, message: `osc state ${d.x}` }], warnings: [], script: d, lines: 2,
+  });
+  const res = runLocalFixPasses({
+    doc: { x: false }, problems: [oscillatingProblem], warnings: [], script: { x: false }, lines: 2,
+    evaluateDoc, applyFixesFn,
+  });
+  assert.equal(applyCalls, 12, "oscillating local fixes stop at 12 passes");
+  assert.equal(res.localFixCount, 12);
+  assert.equal(res.appliedPasses, 12);
+  assert.equal(res.clean, false);
+  assert.equal(res.problems[0].message, `osc state ${res.doc.x}`, "returned problems come from latest re-evaluation of final doc");
+
+  // Shared budget across calls: starting at localFixCount 10 only 2 more passes are allowed.
+  applyCalls = 0;
+  const shared = runLocalFixPasses({
+    doc: { x: false }, problems: [oscillatingProblem], warnings: [], script: { x: false }, lines: 2,
+    evaluateDoc, applyFixesFn, localFixCount: 10,
+  });
+  assert.equal(applyCalls, 2);
+  assert.equal(shared.localFixCount, 12);
+
+  // Mixed case: error's fix fails in applyOp while warning's fix applies -> clean=false, error still in problems,
+  // and applyFixesFn was called (applied warning fixed), but loop does NOT pretend problems are gone.
+  const errItem = { path: "/a", code: "errFix", message: "still broken", fix: [{ op: "replace", path: "/missing", value: 1 }] };
+  const warnItem = { path: "/w", code: "warnFix", message: "warn", fix: [{ op: "replace", path: "/beats/0/tag", value: "ok" }] };
+  let warnedApplied = false;
+  const mixed = runLocalFixPasses({
+    doc: { tag: "old" }, problems: [errItem], warnings: [warnItem], script: null, lines: 2,
+    applyFixesFn: (d, list) => {
+      const hasWarn = list.some((p) => p.code === "warnFix");
+      if (hasWarn && !warnedApplied) {
+        warnedApplied = true;
+        return { script: { ...d, tag: "ok" }, applied: [{ path: "/w", code: "warnFix" }], failed: [{ path: "/a", code: "errFix" }] };
+      }
+      return { script: d, applied: [], failed: list.map((p) => ({ code: p.code })) };
+    },
+    evaluateDoc: (d) => ({ problems: [errItem], warnings: d.tag === "ok" ? [] : [warnItem], script: d, lines: 2 }),
+  });
+  assert.equal(mixed.clean, false, "caller must proceed to LLM repair for remaining error rather than continue past it");
+  assert.equal(mixed.problems.length, 1);
+  assert.equal(mixed.problems[0].code, "errFix");
+  assert.equal(mixed.warnings.length, 0, "warning fix did run and is reflected in fresh warnings");
+});
+
+test("storyboard repair loop: local-only fixes skip storyboard-repair LLM, mixed fixes send remaining problems", async () => {
+  const castDoc = {
+    title: "雨", logline: "两人在教室躲雨", event: "等雨停", setting: { stage: "stage_a", location: "教室" },
+    cast: [{ id: "a", model: "m_a", name: "灯", role: "发起者" }, { id: "b", model: "m_b", name: "爽世", role: "回应者" }],
+    outline: ["1", "2", "3", "4"],
+  };
+  const dialogueDoc = {
+    title: "雨",
+    lines: [{ say: "a", text: "今天也一起练习吧。" }, { say: "b", text: "嗯。" }, { narrate: "窗外的雨声很轻。" }],
+  };
+  const cleanSb = {
+    beats: [
+      { scene: "stage_a", location: "教室", camera: "middle", positions: { a: "left", b: "right" } },
+      { line: "l1", motion: "mtn_smile01", expression: "exp_smile01" },
+      { line: "l2", motion: "mtn_idle01" },
+      { line: "l3" },
+    ],
+  };
+  const stagedCfg = { ...STAGED_CONFIG, llm: { ...STAGED_CONFIG.llm, repairRounds: 2, voiceDirection: true } };
+
+  // A: only a locally-fixable problem (focus "centre" -> "center") -> zero storyboard-repair LLM calls.
+  const sbA = {
+    beats: [
+      { scene: "stage_a", location: "教室", camera: "middle", positions: { a: "left", b: "right" } },
+      { camera: "middle", focus: "centre" },
+      { line: "l1", motion: "mtn_smile01" }, { line: "l2" }, { line: "l3" },
+    ],
+  };
+  const labelsA = [];
+  const llmA = {
+    available: true,
+    async json(messages, opts = {}) {
+      labelsA.push(opts.label);
+      if (opts.label === "cast") return { content: JSON.stringify(castDoc) };
+      if (opts.label === "dialogue") return { content: JSON.stringify(dialogueDoc) };
+      if (opts.label === "voice-direction") return { content: JSON.stringify({ lines: [] }) };
+      return { content: JSON.stringify(sbA) };
+    },
+  };
+  const outA = await generateScript({
+    llm: llmA, catalog: CATALOG, request: { prompt: "放学后", language: "zh-Hans" }, config: stagedCfg, logger: quietLogger(),
+  });
+  assert.ok(outA.script);
+  assert.equal(labelsA.filter((l) => l === "storyboard-repair").length, 0, "local fix clearing all storyboard problems skips LLM repair");
+
+  // B: fixable focus "centre" plus non-local speakerOffStage -> storyboard-repair runs with ONLY remaining problem hint
+  // and sees current locally-adjusted draft (focus "center" already applied).
+  const sbB = {
+    beats: [
+      { scene: "stage_a", location: "教室", camera: "middle", positions: { a: "left" } },
+      { camera: "middle", focus: "centre" },
+      { line: "l1", motion: "mtn_smile01" }, { line: "l2" }, { line: "l3" },
+    ],
+  };
+  let repairLastUser = null;
+  const llmB = {
+    available: true,
+    async json(messages, opts = {}) {
+      if (opts.label === "cast") return { content: JSON.stringify(castDoc) };
+      if (opts.label === "dialogue") return { content: JSON.stringify(dialogueDoc) };
+      if (opts.label === "voice-direction") return { content: JSON.stringify({ lines: [] }) };
+      if (opts.label === "storyboard-repair") {
+        repairLastUser = messages.at(-1).content;
+        return { content: JSON.stringify(cleanSb) };
+      }
+      return { content: JSON.stringify(sbB) };
+    },
+  };
+  const outB = await generateScript({
+    llm: llmB, catalog: CATALOG, request: { prompt: "放学后", language: "zh-Hans" }, config: stagedCfg, logger: quietLogger(),
+  });
+  assert.ok(outB.script);
+  assert.ok(repairLastUser, "storyboard-repair LLM was called for remaining speakerOffStage");
+  assert.match(repairLastUser, /speakerOffStage/);
+  assert.doesNotMatch(repairLastUser, /"centre" does not exist/, "locally-fixed focus typo removed from remaining problems list");
+  assert.match(repairLastUser, /"focus":"center"/, "prompt shows locally-adjusted draft with center focus");
 });

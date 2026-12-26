@@ -409,6 +409,38 @@ export const prepareScript = ({ doc, catalog, request = {}, config, logger = con
            warnings: [...(checked.warnings || []), ...groupWarnings] };
 };
 
+// Runs deterministic local fix passes (problem fixes plus warning fixes) with an immediate re-evaluation after
+// every applied pass. `localFixCount` is shared across the whole generate call and capped at `maxPasses` so two
+// oscillating rules can never loop forever. When `clean` is false, the caller decides whether to call the LLM repair.
+export const runLocalFixPasses = ({
+  doc, problems, warnings, script = null, lines = 0, evaluateDoc,
+  localFixCount = 0, maxPasses = 12, applyFixesFn = applyFixes, onApplied = null,
+}) => {
+  let currentDoc = doc, curProblems = problems || [], curWarnings = warnings || [];
+  let parsedScript = script, curLines = lines, passes = localFixCount, appliedPasses = 0;
+  while (passes < maxPasses) {
+    if (!curProblems.length) break;
+    const problemFixes = curProblems.filter((p) => Array.isArray(p.fix) && p.fix.length);
+    const warningFixes = curWarnings.filter((w) => Array.isArray(w.fix) && w.fix.length);
+    if (!problemFixes.length && !warningFixes.length) break;
+    const fixed = applyFixesFn(currentDoc, [...problemFixes, ...warningFixes]);
+    if (!fixed.applied?.length) break;
+    passes += 1;
+    appliedPasses += 1;
+    currentDoc = fixed.script;
+    onApplied?.(fixed.applied.length);
+    const ev = evaluateDoc(currentDoc);
+    curProblems = ev.problems;
+    curWarnings = ev.warnings;
+    parsedScript = ev.script;
+    curLines = ev.lines;
+  }
+  return {
+    doc: currentDoc, problems: curProblems, warnings: curWarnings, script: parsedScript, lines: curLines,
+    clean: curProblems.length === 0, localFixCount: passes, appliedPasses,
+  };
+};
+
 const combineUsage = (calls) => {
   if (!calls.length) return null;
   const out = { calls: [...calls] };
@@ -500,6 +532,33 @@ const generateSingle = async ({ llm, catalog, request, config, logger, signal, r
   let doc = null;
   let lastProblems = [];
   let lastWarnings = [];
+  let localFixCount = 0;
+
+  // Exact same validation chain as the main path, reused after local fixes and before reporting stale errors.
+  const evaluateDoc = (candidateDoc, roundWarnings = []) => {
+    const parsed = parseScript(candidateDoc);
+    let problems = parsed.errors;
+    let warnings = [];
+    if (!problems.length) {
+      const checked = checkScript(parsed.script, site);
+      problems = checked.errors;
+      warnings = [...roundWarnings, ...checked.warnings];
+      if (!problems.length) problems = onStageProblems(candidateDoc.beats, maxOnStage);
+      if (!problems.length && linesOf(candidateDoc) < 2) {
+        const lines = linesOf(candidateDoc);
+        problems = [{ path: "/beats", code: "tooShort", message: `the script has only ${lines} line(s)` }];
+      }
+    }
+    return { script: parsed.script, problems, warnings, lines: linesOf(candidateDoc) };
+  };
+  const buildSuccess = (parsedScript, candidateDoc, warnings, lines) => {
+    logger.info?.(`script ok: ${lines} lines, ${parsedScript.cast.length} cast, ${warnings.length} warning(s)`);
+    const ragMeta = summarizeRag({ singleRag });
+    return {
+      script: parsedScript, doc: candidateDoc, warnings, raw: answer?.content, usage: answer?.usage,
+      ...(ragMeta ? { meta: { rag: ragMeta }, ragContext: singleRag } : {}),
+    };
+  };
 
   for (let round = 0; round <= rounds; round++) {
     if (signal?.aborted) throw signal.reason || new Error("aborted");
@@ -535,45 +594,33 @@ const generateSingle = async ({ llm, catalog, request, config, logger, signal, r
     const roundWarnings = [];
     sanitizeOminousExpressions(doc.beats, { cast: doc.cast, catalog: narrowed, plan, request, warnings: roundWarnings });
 
-    let problems = [];
-    let warnings = [];
-    const parsed = parseScript(doc);
-    problems = parsed.errors;
-    if (!problems.length) {
-      const checked = checkScript(parsed.script, site);
-      problems = checked.errors;
-      warnings = [...roundWarnings, ...checked.warnings];
-      if (!problems.length) problems = onStageProblems(doc.beats, maxOnStage);
-      if (!problems.length) {
-        const lines = linesOf(doc);
-        if (lines < 2) {
-          problems = [{ path: "/beats", code: "tooShort", message: `the script has only ${lines} line(s)` }];
-        } else {
-          logger.info?.(`script ok: ${lines} lines, ${parsed.script.cast.length} cast, ${warnings.length} warning(s)`);
-          const ragMeta = summarizeRag({ singleRag });
-          return {
-            script: parsed.script, doc, warnings, raw: answer.content, usage: answer.usage,
-            ...(ragMeta ? { meta: { rag: ragMeta }, ragContext: singleRag } : {}),
-          };
-        }
-      }
-    }
+    let { script: parsedScript, problems, warnings, lines } = evaluateDoc(doc, roundWarnings);
     lastWarnings = warnings;
     lastProblems = problems;
-    // apply the fixes the checker knows (nearest names, duplicate ids, free positions)
-    const fixable = [...problems, ...warnings].filter((p) => Array.isArray(p.fix) && p.fix.length);
-    if (fixable.length) {
-      const fixed = applyFixes(doc, fixable);
-      if (fixed.applied.length) {
-        logger.info?.(`script round ${round}: applied ${fixed.applied.length} automatic fix(es)`);
-        doc = fixed.script;
-        continue;
-      }
-    }
+    if (!problems.length) return buildSuccess(parsedScript, doc, warnings, lines);
+
+    // Apply deterministic fixes locally and re-evaluate immediately (never burn an LLM round on local fixes alone).
+    const local = runLocalFixPasses({
+      doc, problems, warnings, script: parsedScript, lines,
+      evaluateDoc: (d) => evaluateDoc(d, roundWarnings),
+      localFixCount,
+      onApplied: (n) => logger.info?.(`script round ${round}: applied ${n} automatic fix(es)`),
+    });
+    localFixCount = local.localFixCount;
+    ({ doc, problems, warnings, script: parsedScript, lines } = local);
+    lastWarnings = warnings;
+    lastProblems = problems;
+    if (local.clean) return buildSuccess(parsedScript, doc, warnings, lines);
+
     if (round >= rounds) break;
-    // Repair in the same conversation: the model sees its own answer and the problem list.
-    messages.push({ role: "assistant", content: answer.content.slice(0, 20_000) });
+    // Remaining problems still go to LLM repair: show it the current (locally-fixed) draft and fresh problem list.
+    messages.push({ role: "assistant", content: JSON.stringify(doc).slice(0, 20_000) });
     messages.push({ role: "user", content: REPAIR_HINT(problems) });
+  }
+  if (isObj(doc)) {
+    const fresh = evaluateDoc(doc);
+    lastProblems = fresh.problems;
+    lastWarnings = fresh.warnings;
   }
   throw new StoryWriterError("AI 剧本经过自动修复后仍有错误", {
     details: lastProblems,
@@ -1027,9 +1074,11 @@ const generateStaged = async ({
   const maxOnStage = maxOnStageOf(config);
   let lastProblems = [];
   const rounds = Math.max(0, config.llm.repairRounds ?? 2);
-  for (let round = 0; round <= rounds; round++) {
-    if (signal?.aborted) throw signal.reason || new Error("aborted");
-    const parsed = parseScript(doc);
+  let localFixCount = 0;
+
+  // Exact same validation chain as the main storyboard checks, reused after local fixes and before failure.
+  const evaluateDoc = (candidateDoc) => {
+    const parsed = parseScript(candidateDoc);
     let problems = parsed.errors;
     let warnings = [];
     if (!problems.length) {
@@ -1041,106 +1090,120 @@ const generateStaged = async ({
       // many people on stage is the other staging problem: with maxOnStage 2 the third person has to wait outside.
       const extra = [
         ...warnings.filter((w) => w.code === "speakerOffStage"),
-        ...onStageProblems(doc.beats, maxOnStage),
+        ...onStageProblems(candidateDoc.beats, maxOnStage),
       ];
       if (!problems.length && extra.length) problems = extra;
-      if (!problems.length) {
-        const lines = linesOf(doc);
-        if (lines < 2) {
-          problems = [{ path: "/beats", code: "tooShort", message: `the script has only ${lines} line(s)` }];
-        } else {
-          const vd = await runVoiceDirection(doc, parsed.script);
-          const personaMap = new Map();
-          const eraHint = [request.prompt || "", plan?.event || "", plan?.setting?.location || ""].filter(Boolean).join(" ");
-          const catalogById = new Map((catalog?.models || []).map((m) => [m.id, m]));
-          for (const [cid, entry] of Object.entries(vd.doc?.cast || {})) {
-            const m = entry?.model ? catalogById.get(entry.model) : null;
-            const p = config.story?.personas?.length
-              ? personaEntryFor(config.story.personas, {
-                  id: entry?.model || m?.id,
-                  name: entry?.name || m?.name,
-                  character: m?.character || entry?.name,
-                }, { eraHint })
-              : null;
-            if (p) personaMap.set(cid, p);
-          }
-          const validated = validateAndFixStory(vd.doc, { catalog, prompt: request.prompt || "", personaMap, fix: true });
-          let finalDoc = validated.doc;
-          let finalScript = vd.script;
-          let directorReview = null;
-          if (config.llm?.directorReview === true || request?.directorReview === true) {
-            onProgress("director-review", 0.94, "AI 导演终审");
-            try {
-              const reviewHints = buildLocalizedDirectorReviewHints({
-                doc: finalDoc, catalog, request, config, actingAudit: validated.audit,
-              });
-              const drAnswer = await ask(
-                buildDirectorReviewMessages({
-                  doc: finalDoc, plan, catalog, request, config, actingAudit: validated.audit, reviewHints,
-                }),
-                "director-review",
-              );
-              const drRaw = extractJson(drAnswer.content);
-              const drApplied = applyDirectorReviewPatches({
-                doc: finalDoc, review: drRaw, catalog, warnings: stageWarnings,
-              });
-              finalDoc = drApplied.doc;
-              directorReview = drApplied.review || null;
-              if (drApplied.applied > 0) {
-                const postFix = validateAndFixStory(finalDoc, { catalog, prompt: request.prompt || "", personaMap, fix: true });
-                finalDoc = postFix.doc;
-              }
-            } catch (e) {
-              if (signal?.aborted) throw signal.reason || e;
-              stageWarnings.push(`导演终审跳过：${e.message}`);
-              logger.warn?.(`director-review failed (${e.message}); continuing without director patches`);
-            }
-          }
-          const finalParsed = parseScript(finalDoc);
-          if (!finalParsed.errors.length) finalScript = finalParsed.script;
-          const actingReport = auditStoryActingAndFidelity(finalDoc, { catalog, prompt: request.prompt || "", personaMap });
-          const ragMeta = summarizeRag({ castRag, dialogueRag });
-          logger.info?.(`script ok: ${lines} lines, ${plan.cast.length} cast, ${warnings.length} warning(s)`);
-          return {
-            script: finalScript, doc: finalDoc, warnings: [...stageWarnings, ...mergeWarnings, ...warnings], raw: answer.content,
-            usage: combineUsage(usages), plan, dialogue, stages,
-            ...(directorReview ? { directorReview } : {}),
-            ...(exploreResult ? {
-              toolCalls: exploreResult.toolCallsUsed,
-              agentMode: exploreResult.modeUsed,
-              agentSteps: exploreResult.agentSteps,
-            } : {}),
-            ...(agentFallback ? { agentFallback: true } : {}),
-            actingReport,
-            ...(ragMeta ? { meta: { rag: ragMeta }, ragContext: dialogueRag || castRag } : {}),
-            normalization: {
-              pipeline: requestedPipeline, lineBreaks: lineBreakStats,
-              dialogueLint: dialogueLintStats,
-              direction: merged.normalization?.direction || null,
-              names: merged.normalization?.names || { repaired: 0, dropped: 0 },
-              ...(vd.voiceDirection ? { voiceDirection: vd.voiceDirection } : {}),
-              ...(validated.fixes.length ? { actingFixes: validated.fixes.length } : {}),
-            },
-          };
+      if (!problems.length && linesOf(candidateDoc) < 2) {
+        const lines = linesOf(candidateDoc);
+        problems = [{ path: "/beats", code: "tooShort", message: `the script has only ${lines} line(s)` }];
+      }
+    }
+    return { script: parsed.script, problems, warnings, lines: linesOf(candidateDoc) };
+  };
+
+  const finishSuccess = async (candidateDoc, initialScript, warnings) => {
+    const vd = await runVoiceDirection(candidateDoc, initialScript);
+    const personaMap = new Map();
+    const eraHint = [request.prompt || "", plan?.event || "", plan?.setting?.location || ""].filter(Boolean).join(" ");
+    const catalogById = new Map((catalog?.models || []).map((m) => [m.id, m]));
+    for (const [cid, entry] of Object.entries(vd.doc?.cast || {})) {
+      const m = entry?.model ? catalogById.get(entry.model) : null;
+      const p = config.story?.personas?.length
+        ? personaEntryFor(config.story.personas, {
+            id: entry?.model || m?.id,
+            name: entry?.name || m?.name,
+            character: m?.character || entry?.name,
+          }, { eraHint })
+        : null;
+      if (p) personaMap.set(cid, p);
+    }
+    const validated = validateAndFixStory(vd.doc, { catalog, prompt: request.prompt || "", personaMap, fix: true });
+    let finalDoc = validated.doc;
+    let finalScript = vd.script;
+    let directorReview = null;
+    if (config.llm?.directorReview === true || request?.directorReview === true) {
+      onProgress("director-review", 0.94, "AI 导演终审");
+      try {
+        const reviewHints = buildLocalizedDirectorReviewHints({
+          doc: finalDoc, catalog, request, config, actingAudit: validated.audit,
+        });
+        const drAnswer = await ask(
+          buildDirectorReviewMessages({
+            doc: finalDoc, plan, catalog, request, config, actingAudit: validated.audit, reviewHints,
+          }),
+          "director-review",
+        );
+        const drRaw = extractJson(drAnswer.content);
+        const drApplied = applyDirectorReviewPatches({
+          doc: finalDoc, review: drRaw, catalog, warnings: stageWarnings,
+        });
+        finalDoc = drApplied.doc;
+        directorReview = drApplied.review || null;
+        if (drApplied.applied > 0) {
+          const postFix = validateAndFixStory(finalDoc, { catalog, prompt: request.prompt || "", personaMap, fix: true });
+          finalDoc = postFix.doc;
         }
+      } catch (e) {
+        if (signal?.aborted) throw signal.reason || e;
+        stageWarnings.push(`导演终审跳过：${e.message}`);
+        logger.warn?.(`director-review failed (${e.message}); continuing without director patches`);
       }
     }
+    const finalParsed = parseScript(finalDoc);
+    if (!finalParsed.errors.length) finalScript = finalParsed.script;
+    const actingReport = auditStoryActingAndFidelity(finalDoc, { catalog, prompt: request.prompt || "", personaMap });
+    const ragMeta = summarizeRag({ castRag, dialogueRag });
+    const lines = linesOf(candidateDoc);
+    logger.info?.(`script ok: ${lines} lines, ${plan.cast.length} cast, ${warnings.length} warning(s)`);
+    return {
+      script: finalScript, doc: finalDoc, warnings: [...stageWarnings, ...mergeWarnings, ...warnings], raw: answer.content,
+      usage: combineUsage(usages), plan, dialogue, stages,
+      ...(directorReview ? { directorReview } : {}),
+      ...(exploreResult ? {
+        toolCalls: exploreResult.toolCallsUsed,
+        agentMode: exploreResult.modeUsed,
+        agentSteps: exploreResult.agentSteps,
+      } : {}),
+      ...(agentFallback ? { agentFallback: true } : {}),
+      actingReport,
+      ...(ragMeta ? { meta: { rag: ragMeta }, ragContext: dialogueRag || castRag } : {}),
+      normalization: {
+        pipeline: requestedPipeline, lineBreaks: lineBreakStats,
+        dialogueLint: dialogueLintStats,
+        direction: merged.normalization?.direction || null,
+        names: merged.normalization?.names || { repaired: 0, dropped: 0 },
+        ...(vd.voiceDirection ? { voiceDirection: vd.voiceDirection } : {}),
+        ...(validated.fixes.length ? { actingFixes: validated.fixes.length } : {}),
+      },
+    };
+  };
+
+  for (let round = 0; round <= rounds; round++) {
+    if (signal?.aborted) throw signal.reason || new Error("aborted");
+    let { script: parsedScript, problems, warnings } = evaluateDoc(doc);
     lastProblems = problems;
-    const fixable = [...problems, ...warnings].filter((p) => Array.isArray(p.fix) && p.fix.length);
-    if (fixable.length) {
-      const fixed = applyFixes(doc, fixable);
-      if (fixed.applied.length) {
-        logger.info?.(`storyboard round ${round}: applied ${fixed.applied.length} automatic fix(es)`);
-        doc = fixed.script;
-        continue;
-      }
-    }
+    if (!problems.length) return await finishSuccess(doc, parsedScript, warnings);
+
+    // Apply deterministic fixes locally and re-evaluate immediately; never consume an LLM repair on warning fixes.
+    const local = runLocalFixPasses({
+      doc, problems, warnings, script: parsedScript,
+      evaluateDoc,
+      localFixCount,
+      onApplied: (n) => logger.info?.(`storyboard round ${round}: applied ${n} automatic fix(es)`),
+    });
+    localFixCount = local.localFixCount;
+    const locallyAdjusted = local.appliedPasses > 0;
+    ({ doc, problems, warnings, script: parsedScript } = local);
+    lastProblems = problems;
+    if (local.clean) return await finishSuccess(doc, parsedScript, warnings);
+
     if (round === rounds) break;
     onProgress("storyboard", 0.48 + (round + 1) * 0.12, `AI 修正分镜 (${round + 1}/${rounds})`);
     logger.warn?.(`storyboard has ${problems.length} problem(s); repair ${round + 1}/${rounds}: ` +
       problems.slice(0, 3).map((p) => `${p.path || "/"} ${p.code}`).join("; "));
-    const repaired = await ask(buildStoryboardRepairMessages({ plan, dialogue, storyboard, problems, catalog, request,
-      config }), "storyboard-repair", { stage: "storyboard" }).catch((e) => failed("修正分镜", e));
+    const repaired = await ask(buildStoryboardRepairMessages({
+      plan, dialogue, storyboard: locallyAdjusted ? doc : storyboard, problems, catalog, request, config,
+    }), "storyboard-repair", { stage: "storyboard" }).catch((e) => failed("修正分镜", e));
     const next = extractJson(repaired.content);
     if (!isObj(next)) throw new StoryWriterError("AI 修正结果不是 JSON 对象", { details: repaired.content.slice(0, 1000) });
     storyboard = next;
@@ -1149,6 +1212,8 @@ const generateStaged = async ({
     doc = normalize(merged.doc, { catalog, request, config });
     mergeWarnings = merged.warnings;
   }
+  // Never report stale problems that local fixes already resolved (or already-changed problems after the last pass).
+  lastProblems = evaluateDoc(doc).problems;
 
   // ---- 分镜降级 ---------------------------------------------------------------------------------------------
   // 分镜经修复仍有错误时不再直接失败：台词稿逐字保留，退回“默认走位 + 无动作演出”的可用剧本，
