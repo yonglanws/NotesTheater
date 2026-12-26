@@ -14,7 +14,7 @@ import {
   RawFrameBufferPool,
   RawFramePipeSender,
 } from "../render/rawFramePool.js";
-import { createPipeSession } from "../render/renderer.js";
+import { createPipeSession, MAX_PENDING_PIPE_FRAMES } from "../render/renderer.js";
 import {
   isRustExporterAvailable,
   resetRustExporterCache,
@@ -609,6 +609,87 @@ test("openVideoPipe(format=yuv420p) and Rust CLI fallback decode exact multi-fra
     (err) => err?.statusCode === 400 && /before any frame/i.test(err?.message || ""),
   );
   mjpegSession.abort();
+});
+
+test("createPipeSession bounds out-of-order pending frames: unfillable sequence gap fails job and clears Map", async () => {
+  const dir = makeTmpDir("ournotes-pipe-gap-limit-");
+  const makeMockPipe = () => {
+    const written = [];
+    return {
+      written,
+      openPipe: async () => ({
+        encoder: "mock-mjpeg-limit",
+        async writeFrame(buf) { written.push(buf[0]); },
+        async finish() { return { ok: true }; },
+        abort() {},
+      }),
+    };
+  };
+
+  // Sequential out-of-order inserts with frame 0 never arriving: 64 fit, 65th overflows and releases all buffers.
+  const a = makeMockPipe();
+  const s1 = createPipeSession({
+    pipeVideoFile: path.join(dir, "s1.mp4"), fps: 30, width: 64, height: 64,
+    config: { useRustExporter: false }, openPipe: a.openPipe,
+  });
+  for (let n = 1; n <= MAX_PENDING_PIPE_FRAMES; n++) {
+    await s1.onFrame(n, Buffer.from([n]));
+  }
+  assert.equal(s1.pendingCount, MAX_PENDING_PIPE_FRAMES, "pending fills up to limit without throwing prematurely");
+  assert.deepEqual(a.written, [], "nothing written while frame 0 is missing");
+
+  await assert.rejects(
+    () => s1.onFrame(MAX_PENDING_PIPE_FRAMES + 1, Buffer.from([99])),
+    (err) => err?.code === "PIPE_FRAME_GAP_OVERFLOW" && /frame 0/.test(err.message) && /pending/.test(err.message),
+  );
+  assert.equal(s1.pendingCount, 0, "pending Map cleared on overflow so buffered JPEG Buffers are released");
+  await assert.rejects(() => s1.onFrame(100, Buffer.from([100])), (err) => err?.code === "PIPE_FRAME_GAP_OVERFLOW");
+  assert.equal(s1.pendingCount, 0, "no further frames buffered after overflow failure");
+  await assert.rejects(() => s1.finish(), (err) => err?.code === "PIPE_FRAME_GAP_OVERFLOW");
+  await s1.abort();
+  assert.equal(s1.pendingCount, 0);
+  assert.deepEqual(a.written, []);
+
+  // Concurrent burst without awaiting each frame: also bounded, never wedges or leaves buffers behind.
+  const b = makeMockPipe();
+  const s2 = createPipeSession({
+    pipeVideoFile: path.join(dir, "s2.mp4"), fps: 30, width: 64, height: 64,
+    config: { useRustExporter: false }, openPipe: b.openPipe,
+  });
+  const settled = await Promise.allSettled(
+    Array.from({ length: MAX_PENDING_PIPE_FRAMES + 20 }, (_, k) => s2.onFrame(k + 1, Buffer.from([k + 1]))),
+  );
+  assert.ok(settled.some((r) => r.status === "rejected" && r.reason?.code === "PIPE_FRAME_GAP_OVERFLOW"));
+  assert.equal(s2.pendingCount, 0);
+  await s2.abort();
+});
+
+test("createPipeSession writes normal small-window out-of-order frames in exact sequence once gap fills", async () => {
+  const dir = makeTmpDir("ournotes-pipe-ooo-ok-");
+  const written = [];
+  const s = createPipeSession({
+    pipeVideoFile: path.join(dir, "ok.mp4"), fps: 30, width: 64, height: 64,
+    config: { useRustExporter: false },
+    openPipe: async () => ({
+      encoder: "mock-mjpeg-ok",
+      async writeFrame(buf) { written.push(buf[0]); },
+      async finish() { return { ok: true }; },
+      abort() {},
+    }),
+  });
+  await s.onFrame(1, Buffer.from([1]));
+  await s.onFrame(2, Buffer.from([2]));
+  assert.equal(s.pendingCount, 2);
+  await s.onFrame(0, Buffer.from([0]));
+  assert.deepEqual(written, [0, 1, 2]);
+  assert.equal(s.pendingCount, 0);
+
+  await s.onFrame(5, Buffer.from([5]));
+  await s.onFrame(4, Buffer.from([4]));
+  await s.onFrame(3, Buffer.from([3]));
+  assert.deepEqual(written, [0, 1, 2, 3, 4, 5], "contiguous frames flush in exact order after gap fills");
+  assert.equal(s.pendingCount, 0);
+  assert.deepEqual(await s.finish(), { ok: true });
 });
 
 // ============================================================================

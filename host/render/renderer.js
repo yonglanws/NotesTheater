@@ -176,11 +176,17 @@ const createDecodePool = ({ sampleRate, signal, logger, concurrency = 4 }) => {
 
 const badRequestError = (msg) => Object.assign(new Error(msg), { statusCode: 400 });
 
+// Upper bound on out-of-order MJPEG frames buffered while their expected sequence gap (nextFrame) is still missing.
+// Normal transports (serial WebSocket, awaited HTTP posts) keep only a tiny window in flight; 64 frames caps buffered
+// JPEG Buffer memory so an upstream sequence gap that never arrives cannot grow `pending` without bound.
+export const MAX_PENDING_PIPE_FRAMES = 64;
+
 export const createPipeSession = ({
   pipeVideoFile, fps, width, height = 600, config, signal, logger = console, openPipe = null,
 }) => {
   const pending = new Map();
   let nextFrame = 0;
+  let frameGapOverflowError = null;
   let pipe = null;
   let pipeFormat = null;
   let initPromise = null;
@@ -253,10 +259,28 @@ export const createPipeSession = ({
     }
   };
 
+  const failFrameGapOverflow = (receivedFrame) => {
+    const err = new Error(
+      `out-of-order pipe frame backlog exceeded ${MAX_PENDING_PIPE_FRAMES} pending frames while waiting for frame ` +
+      `${nextFrame} (received frame ${receivedFrame}, pending=${pending.size}); failing pipe session`,
+    );
+    err.code = "PIPE_FRAME_GAP_OVERFLOW";
+    err.statusCode = 400;
+    frameGapOverflowError = err;
+    pending.clear(); // release buffered JPEG Buffer references immediately
+    return err;
+  };
+
   return {
+    get pendingCount() { return pending.size; },
     onFrame(n, buf) {
+      if (frameGapOverflowError) return Promise.reject(frameGapOverflowError);
       pending.set(n, buf);
+      if (pending.size > MAX_PENDING_PIPE_FRAMES && !pending.has(nextFrame)) {
+        return Promise.reject(failFrameGapOverflow(n));
+      }
       const op = writeChain.then(async () => {
+        if (frameGapOverflowError) throw frameGapOverflowError;
         const p = await ensurePipe("mjpeg");
         while (pending.has(nextFrame)) {
           const frameBuf = pending.get(nextFrame);
@@ -264,6 +288,9 @@ export const createPipeSession = ({
           nextFrame++;
           lastMjpegFrame = frameBuf;
           await p.writeFrame(frameBuf);
+        }
+        if (pending.size > MAX_PENDING_PIPE_FRAMES && !pending.has(nextFrame)) {
+          throw failFrameGapOverflow(n);
         }
       });
       writeChain = op.catch(() => {});
@@ -316,7 +343,12 @@ export const createPipeSession = ({
     },
     async finish() {
       await writeChain;
-      if (pending.size) throw new Error(`missing frame ${nextFrame} in pipe stream`);
+      if (frameGapOverflowError) { pending.clear(); throw frameGapOverflowError; }
+      if (pending.size) {
+        const missing = nextFrame;
+        pending.clear();
+        throw new Error(`missing frame ${missing} in pipe stream`);
+      }
       if (!pipe && initPromise) pipe = await initPromise;
       if (!pipe) throw new Error("no frames were streamed to ffmpeg");
       lastRawFrame = null;
@@ -324,6 +356,7 @@ export const createPipeSession = ({
       return pipe.finish();
     },
     abort() {
+      pending.clear();
       lastRawFrame = null;
       lastMjpegFrame = null;
       if (pipe) return Promise.resolve(pipe.abort()).catch(() => {});
