@@ -20,13 +20,13 @@ import {
   sanitizeIrodoriCaption,
 } from "./irodoriControl.js";
 import {
-  V5_MF_TRANSLATE_RULES,
+  buildV5TranslateRules,
   isIrodoriV5,
   isIrodoriV5Mf,
+  isIrodoriV5Rf,
   isNonVerbalV5Input,
-  pickNonVerbalCueV5,
+  normalizeV5SpeechText,
   resolveV5StyleCaption,
-  sanitizeV5TaggedText,
 } from "./irodoriV5.js";
 
 export {
@@ -182,6 +182,8 @@ export class VoiceBook {
       ) || "",
     );
 
+    const irodoriVariant = cfg.irodori?.variant || "v4";
+    const v5Irodori = isIrodori && isIrodoriV5(irodoriVariant);
     const rawLineCaption =
       typeof options?.ttsCaption === "string" ? options.ttsCaption.trim() : "";
     const fallbackCaption = String(
@@ -191,14 +193,19 @@ export class VoiceBook {
       ) || "",
     );
     const sanitizedLineCaption = rawLineCaption
-      ? sanitizeIrodoriCaption(
-          rawLineCaption,
-          isIrodori ? { requireKanaForCjk: true } : undefined,
-        )
+      ? v5Irodori
+        ? sanitizeIrodoriCaption(rawLineCaption, { variant: irodoriVariant })
+        : sanitizeIrodoriCaption(
+            rawLineCaption,
+            isIrodori ? { requireKanaForCjk: true } : undefined,
+          )
       : "";
     const caption = isIrodori
       ? sanitizedLineCaption ||
-        sanitizeIrodoriCaption(fallbackCaption, { requireKanaForCjk: true })
+        sanitizeIrodoriCaption(
+          fallbackCaption,
+          v5Irodori ? { variant: irodoriVariant } : { requireKanaForCjk: true },
+        )
       : sanitizedLineCaption || fallbackCaption;
 
     // `speed` is Irodori's own field; a preset's speedFactor also drives it so the existing pacing presets keep working.
@@ -257,11 +264,31 @@ export class VoiceBook {
       "sovitsWeightsPath",
       v?.sovitsWeightsPath || "",
     );
-    const cfgScaleCaption = pick("cfgScaleCaption", v?.cfgScaleCaption);
-    const cfgScaleSpeaker = pick("cfgScaleSpeaker", v?.cfgScaleSpeaker);
+    const numOpt = (key, fallbackVal) => {
+      const raw = pick(key, fallbackVal);
+      if (raw === undefined || raw === null || raw === "") return undefined;
+      const n = Number(raw);
+      return Number.isFinite(n) ? n : undefined;
+    };
+    const strOpt = (key, fallbackVal = "") => {
+      const raw = pick(key, fallbackVal);
+      return raw === undefined || raw === null ? "" : String(raw).trim();
+    };
+    const cfgScaleCaption = numOpt("cfgScaleCaption", v?.cfgScaleCaption);
+    const cfgScaleSpeaker = numOpt("cfgScaleSpeaker", v?.cfgScaleSpeaker);
     const speakerKvScale = v?.speakerKvScale;
     const speakerKvMinT = v?.speakerKvMinT;
     const speakerKvMaxLayers = v?.speakerKvMaxLayers;
+    const continuationWav = strOpt("continuationWav", v?.continuationWav);
+    const originalText = strOpt("originalText", v?.originalText);
+    const voiceCaption = strOpt("voiceCaption", v?.voiceCaption);
+    const numCandidates = numOpt("numCandidates", v?.numCandidates);
+    const durationScale = numOpt("durationScale", v?.durationScale);
+    const cfgScaleText = numOpt("cfgScaleText", v?.cfgScaleText);
+    const cfgScaleVoice = numOpt("cfgScaleVoice", v?.cfgScaleVoice);
+    const cfgScaleStyle = numOpt("cfgScaleStyle", v?.cfgScaleStyle);
+    const cfgScaleTag = numOpt("cfgScaleTag", v?.cfgScaleTag);
+    const tScheduleMode = strOpt("tScheduleMode", v?.tScheduleMode).toLowerCase();
     return {
       name: v?.name || "",
       matched: !!v,
@@ -290,12 +317,24 @@ export class VoiceBook {
       ...(Number.isFinite(speakerKvScale) ? { speakerKvScale } : {}),
       ...(Number.isFinite(speakerKvMinT) ? { speakerKvMinT } : {}),
       ...(Number.isInteger(speakerKvMaxLayers) ? { speakerKvMaxLayers } : {}),
+      ...(continuationWav ? { continuationWav } : {}),
+      ...(originalText ? { originalText } : {}),
+      ...(voiceCaption ? { voiceCaption } : {}),
+      ...(numCandidates !== undefined ? { numCandidates } : {}),
+      ...(durationScale !== undefined ? { durationScale } : {}),
+      ...(cfgScaleText !== undefined ? { cfgScaleText } : {}),
+      ...(cfgScaleVoice !== undefined ? { cfgScaleVoice } : {}),
+      ...(cfgScaleStyle !== undefined ? { cfgScaleStyle } : {}),
+      ...(cfgScaleTag !== undefined ? { cfgScaleTag } : {}),
+      ...(tScheduleMode ? { tScheduleMode } : {}),
       key:
         `${v?.name || "default"}|${lab}|${specialScene ? "special" : "normal"}|${refAudioPath}|${refAudioPaths.join(",")}|` +
         `${loraAdapter}|${caption}|${speed}|${numSteps}|${promptText}|${promptLang}|` +
         `${gptWeightsPath}|${sovitsWeightsPath}|${speedFactor}|${temperature}|${topK}|${topP}|${repetitionPenalty}|` +
         `${fragmentInterval}|${cfgScaleCaption ?? ""}|${cfgScaleSpeaker ?? ""}|${speakerKvScale ?? ""}|` +
-        `${speakerKvMinT ?? ""}|${speakerKvMaxLayers ?? ""}`,
+        `${speakerKvMinT ?? ""}|${speakerKvMaxLayers ?? ""}|` +
+        `${continuationWav}|${originalText}|${voiceCaption}|${numCandidates ?? ""}|${durationScale ?? ""}|` +
+        `${cfgScaleText ?? ""}|${cfgScaleVoice ?? ""}|${cfgScaleStyle ?? ""}|${cfgScaleTag ?? ""}|${tScheduleMode}`,
     };
   }
 }
@@ -311,13 +350,25 @@ export const hasKana = (text) =>
 export const isJapaneseSpeechText = (text) =>
   hasKana(text) || /[\u3400-\u9fff]/.test(String(text || ""));
 
-const normalizeV5SpeechInput = (text, { caption = "", emotion = "" } = {}) =>
-  sanitizeV5TaggedText(
-    isNonVerbalV5Input(text)
-      ? pickNonVerbalCueV5(text, caption, emotion)
-      : text,
-    { emotion },
-  );
+const normalizeV5SpeechInput = (
+  text,
+  { caption = "", emotion = "", ensureLeadingTag = true } = {},
+) => normalizeV5SpeechText(text, { caption, emotion, ensureLeadingTag });
+
+// Irodori v5 can synthesize from reference audio, continuation pair, or (v5-rf) a voice_caption alone.
+// v4 still strictly requires reference audio.
+const hasIrodoriVoiceSource = (voice, variant) => {
+  if (hasVoiceReference(voice)) return true;
+  if (!isIrodoriV5(variant) || !voice) return false;
+  if (String(voice.continuationWav || "").trim() && String(voice.originalText || "").trim()) return true;
+  return isIrodoriV5Rf(variant) && Boolean(String(voice.voiceCaption || "").trim());
+};
+
+const asFiniteNumber = (value) => {
+  if (value === undefined || value === null || value === "") return undefined;
+  const n = Number(value);
+  return Number.isFinite(n) ? n : undefined;
+};
 
 const cachedAudio = (cacheDir, key) => {
   const file = path.join(cacheDir, `${key}.wav`);
@@ -618,10 +669,25 @@ export class IrodoriClient {
 
     const v5 = isIrodoriV5(d.variant);
     const v5Mf = isIrodoriV5Mf(d.variant);
+    const hasRef = refs.length > 0 || Boolean(singleRef);
+    const continuationWav = String(voice.continuationWav ?? d.continuationWav ?? "").trim();
+    const originalText = String(voice.originalText ?? d.originalText ?? "").trim();
+    const hasContinuation = v5 && Boolean(continuationWav && originalText);
+    const rawScheduleMode =
+      voice.tScheduleMode ??
+      d.tScheduleMode ??
+      voice.t_schedule_mode ??
+      d.t_schedule_mode ??
+      "linear";
+    const rawScheduleLower = String(rawScheduleMode).trim().toLowerCase();
+    const scheduleMode = ["linear", "sway", "nonuniform"].includes(rawScheduleLower)
+      ? rawScheduleLower
+      : "linear";
     const normalizedText = v5
       ? normalizeV5SpeechInput(text, {
           caption: voice.caption,
           emotion: voice.emotion,
+          ensureLeadingTag: !hasContinuation,
         })
       : normalizeIrodoriSpeechText(text, {
           caption: voice.caption,
@@ -643,14 +709,20 @@ export class IrodoriClient {
     const irodori = {};
     if (refs.length) irodori.ref_wavs = refs;
     else if (singleRef) irodori.ref_wav = singleRef;
-    if (!v5 && voice.loraAdapter) irodori.lora_adapter = voice.loraAdapter;
-    if (v5 && d.clarityStyleEnabled === true) {
+    // LoRA is stripped ONLY for MeanFlow (`v5-mf`); v4 and `v5-rf` pass it through (v5 RF server needs
+    // IRODORI_V5_DISABLE_LORA=0 enabled server-side to apply LoRA).
+    if (!v5Mf && voice.loraAdapter) irodori.lora_adapter = voice.loraAdapter;
+    if (v5) {
       const baseCaption = voice.caption
-        ? sanitizeIrodoriCaption(voice.caption, { requireKanaForCjk: true })
+        ? sanitizeIrodoriCaption(voice.caption, { variant: d.variant })
+        : "";
+      const defaultStyleCaption = d.defaultStyleCaption
+        ? sanitizeIrodoriCaption(d.defaultStyleCaption, { variant: d.variant })
         : "";
       const styleCaption = resolveV5StyleCaption(baseCaption, {
-        clarityEnabled: true,
-        defaultStyleCaption: d.defaultStyleCaption,
+        clarityEnabled: d.clarityStyleEnabled === true,
+        defaultStyleCaption,
+        emotion: voice.emotion || "",
       });
       if (styleCaption) irodori.style_caption = styleCaption;
     } else if (voice.caption) {
@@ -658,29 +730,36 @@ export class IrodoriClient {
         requireKanaForCjk: true,
       });
       if (sanitized) {
-        if (v5) irodori.style_caption = sanitized;
-        else irodori.caption = sanitized;
+        irodori.caption = sanitized;
       }
     }
     if (v5) {
-      const continuationWav = String(voice.continuationWav ?? "").trim();
-      const originalText = String(voice.originalText ?? "").trim();
-      if (continuationWav && originalText) {
+      if (hasContinuation) {
         irodori.continuation_wav = continuationWav;
         irodori.original_text = originalText;
       }
-      const numCandidates = Number(voice.numCandidates ?? d.numCandidates);
-      if (Number.isFinite(numCandidates) && numCandidates > 1) {
-        irodori.num_candidates = Math.max(2, Math.round(numCandidates));
+      // The OpenAI-compatible HTTP wrapper encodes only result.audio (the first candidate) and drops 2..N,
+      // so never ask it to generate extra candidates over HTTP regardless of numCandidates config.
+      irodori.num_candidates = 1;
+      // voice_caption is v5-rf only and mutually exclusive with reference audio (ref wins).
+      if (!v5Mf) {
+        const voiceCaption = String(
+          voice.voiceCaption ?? d.voiceCaption ?? "",
+        ).trim();
+        if (!hasRef && voiceCaption) irodori.voice_caption = voiceCaption;
       }
     }
     const numSteps = Number(voice.numSteps || d.numSteps || 0);
     if (v5Mf) {
-      irodori.num_steps =
-        Number.isFinite(numSteps) && numSteps > 0 ? Math.min(4, numSteps) : 4;
+      // MeanFlow is distilled for fixed 4 steps regardless of configured numSteps.
+      irodori.num_steps = 4;
     } else if (v5) {
       irodori.num_steps =
-        Number.isFinite(numSteps) && numSteps > 0 ? Math.min(40, numSteps) : 24;
+        Number.isFinite(numSteps) && numSteps > 0
+          ? Math.min(40, numSteps)
+          : scheduleMode === "nonuniform"
+            ? 24
+            : 40;
     } else if (Number.isFinite(numSteps) && numSteps > 0) {
       irodori.num_steps = numSteps;
     }
@@ -731,13 +810,9 @@ export class IrodoriClient {
           irodori.speaker_kv_max_layers = kvMaxLayers;
       }
     } else if (!v5Mf) {
-      // Non-MeanFlow v5-rf keeps full classifier-free guidance and its schedule mode (no LoRA / speaker-KV lock).
+      // Non-MeanFlow v5-rf keeps full classifier-free guidance, LoRA and speaker-KV options, and schedule mode.
       const cfgValue = (voiceValue, configValue, fallback) =>
-        Number.isFinite(voiceValue)
-          ? voiceValue
-          : Number.isFinite(configValue)
-            ? configValue
-            : fallback;
+        asFiniteNumber(voiceValue) ?? asFiniteNumber(configValue) ?? fallback;
       irodori.cfg_scale_text = cfgValue(voice.cfgScaleText, d.cfgScaleText, 3);
       irodori.cfg_scale_caption = cfgValue(
         voice.cfgScaleCaption,
@@ -754,10 +829,14 @@ export class IrodoriClient {
         d.cfgScaleStyle,
         3,
       );
-      const cfgTag = Number.isFinite(voice.cfgScaleTag)
-        ? voice.cfgScaleTag
-        : d.cfgScaleTag;
-      if (Number.isFinite(cfgTag)) irodori.cfg_scale_tag = cfgTag;
+      const cfgTag = asFiniteNumber(
+        voice.cfgScaleTag ?? d.cfgScaleTag,
+      );
+      if (cfgTag !== undefined) irodori.cfg_scale_tag = cfgTag;
+      const cfgVoice = asFiniteNumber(
+        voice.cfgScaleVoice ?? d.cfgScaleVoice,
+      );
+      if (cfgVoice !== undefined) irodori.cfg_scale_voice = cfgVoice;
       if (specialScene) {
         const targetSpecialCaption = Number.isFinite(
           d.specialSceneCfgScaleCaption,
@@ -768,28 +847,38 @@ export class IrodoriClient {
           Number(irodori.cfg_scale_caption ?? 3),
           targetSpecialCaption,
         );
+        irodori.cfg_scale_style = Math.max(
+          Number(irodori.cfg_scale_style ?? 3),
+          targetSpecialCaption,
+        );
         irodori.cfg_scale_speaker = Math.max(
           Number(irodori.cfg_scale_speaker ?? 5),
           IRODORI_MIN_SPEAKER_CFG_SPECIAL,
         );
       }
-      const rawScheduleMode =
-        voice.tScheduleMode ??
-        d.tScheduleMode ??
-        voice.t_schedule_mode ??
-        d.t_schedule_mode ??
-        "linear";
-      const scheduleMode = String(rawScheduleMode).trim().toLowerCase();
-      irodori.t_schedule_mode = ["linear", "sway", "nonuniform"].includes(
-        scheduleMode,
-      )
-        ? scheduleMode
-        : "linear";
+      irodori.t_schedule_mode = scheduleMode;
+      // speaker_kv_* pass through for v5-rf with speaker reference (server resolve_speaker_kv_options applies them).
+      const kvScale = asFiniteNumber(
+        voice.speakerKvScale ?? d.speakerKvScale,
+      );
+      if (hasRef && kvScale !== undefined && kvScale > 0) {
+        irodori.speaker_kv_scale = kvScale;
+        const kvMinT = asFiniteNumber(
+          voice.speakerKvMinT ?? d.speakerKvMinT,
+        );
+        if (kvMinT !== undefined) irodori.speaker_kv_min_t = kvMinT;
+        const kvMaxLayers = asFiniteNumber(
+          voice.speakerKvMaxLayers ?? d.speakerKvMaxLayers,
+        );
+        if (Number.isInteger(kvMaxLayers) && kvMaxLayers > 0)
+          irodori.speaker_kv_max_layers = kvMaxLayers;
+      }
     }
-    const durationScale =
-      v5 && Number.isFinite(voice.durationScale)
-        ? voice.durationScale
-        : d.durationScale;
+    // duration_scale is sent unmodified: the server computes duration_scale / speed itself.
+    // Prefer setting only one of durationScale / speed; if both are set, effective multiplier is durationScale / speed.
+    const durationScale = v5
+      ? (asFiniteNumber(voice.durationScale) ?? d.durationScale)
+      : d.durationScale;
     if (Number.isFinite(durationScale)) irodori.duration_scale = durationScale;
 
     irodori.chunking_enabled = d.chunkingEnabled !== false;
@@ -802,50 +891,44 @@ export class IrodoriClient {
 
   async synthesize(text, voice, { signal = null } = {}) {
     if (!this.config.enabled) throw new TTSError("TTS is disabled");
-    if (!hasVoiceReference(voice))
+    if (!hasIrodoriVoiceSource(voice, this.config.irodori?.variant))
       throw new TTSError(
         `no reference audio for ${voice.name || "the default voice"}`,
       );
-    const normalizedText = isIrodoriV5(this.config.irodori?.variant)
-      ? normalizeV5SpeechInput(text, {
-          caption: voice.caption,
-          emotion: voice.emotion,
-        })
-      : normalizeIrodoriSpeechText(text, {
-          caption: voice.caption,
-          emotion: voice.emotion,
-        });
+    // Build once so cache key hashes the EXACT effective HTTP payload sent (resolved style_caption,
+    // effective voice_caption, num_steps, duration_scale, speed, t_schedule_mode, cfg_scale_*, refs,
+    // continuation fields, sanitized input text) plus model/variant.
+    const body = this.requestBody(text, voice);
     // Last line of defense; synthesizeStory checks the language first so it can skip the line and keep the report.
-    if (!isJapaneseSpeechText(normalizedText))
+    if (!isJapaneseSpeechText(body.input))
       throw new TTSError(
-        `Irodori reads Japanese only; refusing "${String(normalizedText).slice(0, 30)}"`,
+        `Irodori reads Japanese only; refusing "${String(body.input).slice(0, 30)}"`,
       );
-    return this._cached(normalizedText, voice, signal);
+    return this._cached(body, signal);
   }
 
-  async _cached(text, voice, signal) {
+  async _cached(body, signal) {
     const key = sha256(
       JSON.stringify({
         provider: "irodori",
-        text,
-        voice: voice.key,
-        irodori: this.config.irodori || {},
+        variant: String(this.config.irodori?.variant || "v4"),
+        body,
       }),
     );
     // Do not merge calls from different jobs: the in-flight promise would inherit the first caller's abort signal,
     // so cancelling one job would cancel an identical line another job is waiting for. The disk cache still covers
     // repeated lines once the first synthesis completes.
-    return this._synthesize(key, text, voice, signal);
+    return this._synthesize(key, body, signal);
   }
 
-  async _synthesize(key, text, voice, signal) {
+  async _synthesize(key, body, signal) {
     const hit = cachedAudio(this.cacheDir, key);
     if (hit) return hit;
-    const raw = await this._fetch(text, voice, signal);
+    const raw = await this._fetch(body, signal);
     return storeAudio(this.cacheDir, key, raw, signal);
   }
 
-  async _fetch(text, voice, signal) {
+  async _fetch(body, signal) {
     const c = this.config;
     const timeout = Math.max(1000, Number(c.timeoutMs || 60000));
     const controller = new AbortController();
@@ -874,7 +957,7 @@ export class IrodoriClient {
       response = await fetch(`${this.base}/v1/audio/speech`, {
         method: "POST",
         headers,
-        body: JSON.stringify(this.requestBody(text, voice)),
+        body: JSON.stringify(body),
         signal: controller.signal,
       });
       rawBuf = Buffer.from(await response.arrayBuffer());
@@ -1036,7 +1119,7 @@ export const translateLines = async ({
     }
   }
   if (isIrodoriV5(variant)) {
-    rules.push(V5_MF_TRANSLATE_RULES);
+    rules.push(buildV5TranslateRules(variant));
   } else if (isIrodoriJa) {
     rules.push(
       "Output natural Japanese acting text suitable for Irodori-TTS. Optionally place 0-1 curated inline emoji at a natural clause boundary when it genuinely enhances vocal acting: 🤭 (chuckle), 😮‍💨 (sigh), 😮 (gasp), 🌬️ (panting), 😭 (sob), 🥺 (trembling), 😰 (flustered), 😆 (joy), 😊 (warm), 😠 (angry), 😲 (surprised), 🫣 (shy), 😌 (relieved), 😏 (teasing), 🫶 (gentle), ⏸️ (pause), 👂 (whisper). NEVER use ASMR emojis (🥵, 👅, 💋, 😴, 🥤, 🥴, 👃).",
@@ -1387,6 +1470,10 @@ export const synthesizeStory = async ({
             ? normalizeV5SpeechInput(texts[i], {
                 caption: line.ttsCaption || voice.caption,
                 emotion: emotions[i] || line.emotion,
+                ensureLeadingTag: !(
+                  String(voice.continuationWav || "").trim() &&
+                  String(voice.originalText || "").trim()
+                ),
               })
             : normalizeIrodoriSpeechText(texts[i], {
                 caption: line.ttsCaption || voice.caption,
@@ -1412,7 +1499,11 @@ export const synthesizeStory = async ({
           `TTS: Irodori reads Japanese only; ${line.speakerName} line ${line.beat} has no Japanese text ` +
             "and is silent (enable llm.translateForTts or write the story in Japanese)",
         );
-      } else if (!hasVoiceReference(voice)) {
+      } else if (
+        !(provider === "irodori"
+          ? hasIrodoriVoiceSource(voice, config.irodori?.variant)
+          : hasVoiceReference(voice))
+      ) {
         if (config.required)
           throw new TTSError(
             `no reference audio for ${line.speakerName}: set tts.defaultVoice or add a voice entry`,

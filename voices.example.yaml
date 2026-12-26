@@ -16,8 +16,16 @@
 # 先用 `npm run tts:check` 检查列表，再 `npm run tts:check -- --synthesize` 逐角色试音
 # （裸机若密钥/TTS 地址写在 .env，需 `node --env-file=.env host/tools/tts-check.mjs` 或先导出环境变量）。
 # GPT-SoVITS 的参考音频要求：干净人声、5~15 秒、与 promptText 逐字一致；promptText 错了会明显影响音色。
-# Irodori 只读日文；caption 是表演/韵律描述（强烈建议日语），不是参考音频的逐字文本，也不要写角色身份、
-# 性别、年龄或基础音色词（sanitizeIrodoriCaption 会剥离这些词，并把长度限制在 120 字 / 4 个日文分句内）。
+# Irodori 只读日文；caption 是表演/韵律描述（不是参考音频的逐字文本），也不要写角色身份、性别、年龄或基础音色词
+# （sanitizeIrodoriCaption 会剥离这些词）。v4 的 caption 建议日语，限制 120 字 / 4 个日文分句并做无假名汉字过滤；
+# v5（v5-mf / v5-rf）的 caption 映射为英文（或日文）style_caption，不做假名过滤、不硬切 120 字，上限 256 token / 1000 字符。
+# Irodori v5 音色级扩展字段（详见 docs/tts.md）：
+# - voiceCaption: 仅 v5-rf 的 voice_caption（音色身份/音色质感描述），仅在该角色无参考音频时发送；与 ref_wav/ref_wavs 互斥，ref 优先；v5-mf 不支持也不发送。
+# - continuationWav + originalText: v5 续写对（服务端音频路径 + 其逐字文本），必须成对设置；设置后新文本开头不会自动补 delivery tag 或 [pause]。
+# - numCandidates: 配置接受 1~16，但 v5 走 HTTP 恒发 num_candidates: 1（HTTP 封装只编码第一条音频 result.audio）。
+# - durationScale: v5 duration_scale，原样发送（服务端按 duration_scale / speed 计算；建议 durationScale 与 speed 只设一个）。
+# - cfgScaleText / cfgScaleVoice / cfgScaleStyle / cfgScaleTag（另支持 cfgScaleCaption / cfgScaleSpeaker）、tScheduleMode（linear/sway/nonuniform）：
+#   v5-rf 透传（speakerKv* 也在有参考音频的 v5-rf 透传；LoRA 透传但服务端需 IRODORI_V5_DISABLE_LORA=0）；v5-mf 不发 CFG、speaker_kv_* 或 LoRA。
 # 完整说明见 docs/tts.md。
 
 # 没有单独配置的角色使用这个音色。可以只写 refAudioPath；promptText 建议写。
@@ -70,9 +78,10 @@ voices:
     loraAdapter: /srv/Irodori-TTS/models/LoRA/ournotes/千早爱音/lora_adapter
     refAudioPath: /srv/Irodori-TTS/models/LoRA/ournotes/千早爱音/emotion_refs/main.wav
     # refAudioPaths: [/srv/refs/anon-1.wav, /srv/refs/anon-2.wav]   # 多参考时优先于 refAudioPath
-    caption: 明るく、少し弾むように自然に話している。
+    caption: 明るく、少し弾むように自然に話している。  # v5 下作为 style_caption 发送（也可写英文，如 "bright, cheerful delivery"）
+    # voiceCaption: a bright, youthful voice          # 示例：仅 v5-rf 且无参考音频时才生效（这里配了 refAudioPath 所以不会发送）
     speed: 1.0
-    numSteps: 32
+    numSteps: 32                                       # 显式角色级步数（v5-rf 默认 40；v5-mf 无论写什么都固定发 4）
     emotions:
       - emotion: 开心
         refAudioPath: /srv/Irodori-TTS/models/LoRA/ournotes/千早爱音/emotion_refs/happy.wav

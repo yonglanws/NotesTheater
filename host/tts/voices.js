@@ -3,8 +3,22 @@
 // config.yaml (`tts.voices`) or in a separate YAML/JSON file (`tts.voicesFile`); inline entries override file entries
 // with the same name field by field.
 //
-// Paths (refAudioPath(s), gptWeightsPath, sovitsWeightsPath, loraAdapter) are paths on the TTS server, not on this
+// Paths (refAudioPath(s), gptWeightsPath, sovitsWeightsPath, loraAdapter, continuationWav) are paths on the TTS server, not on this
 // machine. They are never fetched by the host, so no URL check applies; only the TTS base URL is a service endpoint.
+//
+// Irodori v5 notes (variant `v5-mf` / `v5-rf` under `tts.irodori`):
+// - `caption` maps to `style_caption` for v5 (`caption` for v4): overall performance/emotion/pace, not voice identity.
+// - `voiceCaption` maps to `voice_caption` ONLY for `v5-rf` (never `v5-mf`), and ONLY when no reference audio is present
+//   (`ref_wav`/`ref_wavs` win; never sent together because upstream rejects the combination).
+// - `continuationWav` + `originalText` must be set together (voice continuation); new text is never auto-prefixed with a
+//   delivery tag or `[pause]` when continuation is active.
+// - `numCandidates` is accepted in config for compatibility, but HTTP requests always force `num_candidates: 1` for v5
+//   because the OpenAI-compatible HTTP wrapper encodes only the first candidate audio.
+// - `durationScale` (`duration_scale`) is sent as-is: the server computes `duration_scale / speed`. Prefer setting either
+//   `durationScale` or `speed` (`ttsSpeed`), not both; if both are set the effective duration multiplier is `durationScale / speed`.
+// - Global `tts.irodori.defaultStyleCaption` is the fallback `style_caption` used when a line has no explicit caption,
+//   independent of `clarityStyleEnabled`; `clarityStyleEnabled: true` appends emotion-bucketed clarity clauses to non-empty
+//   captions (both English and Japanese, deduped case-insensitively, capped at 256 tokens / 1000 chars).
 const isObj = (v) => !!v && typeof v === "object" && !Array.isArray(v);
 const str = (v) => String(v ?? "").replace(/^\uFEFF/, "").trim();
 
@@ -23,23 +37,31 @@ export const VOICE_KEYS = Object.freeze([
   "name", "characterName", "aliases", "refAudioPath", "refAudioPaths", "promptText", "promptLang",
   "gptWeightsPath", "sovitsWeightsPath", "loraAdapter", "caption", "speed", "numSteps",
   "speakerKvScale", "speakerKvMinT", "speakerKvMaxLayers", "cfgScaleCaption", "cfgScaleSpeaker",
+  "voiceCaption", "continuationWav", "originalText", "numCandidates", "durationScale",
+  "cfgScaleText", "cfgScaleVoice", "cfgScaleStyle", "cfgScaleTag", "tScheduleMode",
   "speedFactor", "temperature", "topK", "topP", "repetitionPenalty", "fragmentInterval", "emotions",
 ]);
 export const EMOTION_KEYS = Object.freeze([
   "label", "emotion", "refAudioPath", "refAudioPaths", "promptText", "promptLang", "loraAdapter", "caption",
   "speed", "numSteps", "cfgScaleCaption", "cfgScaleSpeaker",
+  "voiceCaption", "continuationWav", "originalText", "numCandidates", "durationScale",
+  "cfgScaleText", "cfgScaleVoice", "cfgScaleStyle", "cfgScaleTag", "tScheduleMode",
   "speedFactor", "temperature", "topK", "topP", "repetitionPenalty", "fragmentInterval",
 ]);
 // `name`/`characterName` and `label`/`emotion` are synonyms so an MSST character block can be pasted as-is.
 const PATH_KEYS = ["refAudioPath", "promptText", "promptLang", "gptWeightsPath", "sovitsWeightsPath",
-                   "loraAdapter", "caption"];
+                   "loraAdapter", "caption", "voiceCaption", "continuationWav", "originalText"];
 const NUMBER_KEYS = {
   speedFactor: [0.5, 2, false], speed: [0.25, 4, false], numSteps: [1, 200, true],
   speakerKvScale: [0, 3, false], speakerKvMinT: [0, 1, false], speakerKvMaxLayers: [0, 64, true],
   cfgScaleCaption: [0, 10, false], cfgScaleSpeaker: [0, 10, false],
+  cfgScaleText: [0, 10, false], cfgScaleVoice: [0, 10, false],
+  cfgScaleStyle: [0, 10, false], cfgScaleTag: [0, 10, false],
+  numCandidates: [1, 16, true], durationScale: [0.1, 10, false],
   temperature: [0, 2, false], topK: [1, 100, true], topP: [0, 1, false],
   repetitionPenalty: [0.5, 2, false], fragmentInterval: [0, 2, false],
 };
+const T_SCHEDULE_MODES = new Set(["linear", "sway", "nonuniform"]);
 
 const fail = (issues, path, message) => issues.errors.push({ path, message });
 const warn = (issues, path, message) => issues.warnings.push({ path, message });
@@ -103,6 +125,16 @@ const cleanPaths = (raw, key, path, issues) => {
   return list.length ? list : undefined;
 };
 
+const cleanTScheduleMode = (raw, path, issues) => {
+  if (raw.tScheduleMode === undefined || raw.tScheduleMode === null || raw.tScheduleMode === "") return undefined;
+  const mode = str(raw.tScheduleMode).toLowerCase();
+  if (!T_SCHEDULE_MODES.has(mode)) {
+    warn(issues, `${path}.tScheduleMode`, "expected linear, sway or nonuniform; ignored");
+    return undefined;
+  }
+  return mode;
+};
+
 const cleanEmotion = (raw, path, issues) => {
   if (!isObj(raw)) { warn(issues, path, "an emotion entry must be a mapping; ignored"); return null; }
   unknownKeys(raw, EMOTION_KEYS, path, issues);
@@ -116,6 +148,8 @@ const cleanEmotion = (raw, path, issues) => {
     const value = cleanNumber(raw, key, path, issues);
     if (value !== undefined) out[key] = value;
   }
+  const mode = cleanTScheduleMode(raw, path, issues);
+  if (mode !== undefined) out.tScheduleMode = mode;
   return out;
 };
 
@@ -133,6 +167,13 @@ export const normalizeVoiceEntry = (raw, path, issues) => {
   for (const key of Object.keys(NUMBER_KEYS)) {
     const value = cleanNumber(raw, key, path, issues);
     if (value !== undefined) voice[key] = value;
+  }
+  const mode = cleanTScheduleMode(raw, path, issues);
+  if (mode !== undefined) voice.tScheduleMode = mode;
+  if (Boolean(voice.continuationWav) !== Boolean(voice.originalText)) {
+    warn(issues, path, "continuationWav and originalText must be set together; ignoring incomplete continuation fields");
+    delete voice.continuationWav;
+    delete voice.originalText;
   }
   voice.emotions = (Array.isArray(raw.emotions) ? raw.emotions : [])
     .map((e, i) => cleanEmotion(e, `${path}.emotions[${i}]`, issues)).filter(Boolean);

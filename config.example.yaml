@@ -240,12 +240,17 @@ tts:
   #     sovitsWeightsPath: /srv/gpt-sovits/models/tomori.pth  # 可选
   #     # Irodori 专用字段（provider: irodori 时生效；参考音频路径同样是服务端路径）：
   #     loraAdapter: /srv/Irodori-TTS/models/LoRA/ournotes/高松灯/lora_adapter
-  #     caption: 落ち着いた、穏やかな口調で話している。   # 表演/韵律描述，不要写性别年龄音色词（会被剥离）
-  #     refAudioPaths: [/srv/refs/tomori-1.wav, /srv/refs/tomori-2.wav]   # 多参考，优先于 refAudioPath
+  #     caption: 落ち着いた、穏やかな口調で話している。   # 表演/韵律描述（v5 映射为 style_caption，推荐英文或日文），不要写性别年龄音色词（会被剥离）
+  #     voiceCaption: a clear, gentle voice   # v5-rf 专用 voice_caption（仅 v5-rf 且无参考音频时发送；与 ref_wav/ref_wavs 互斥，有参考音频时 ref 优先绝不并发；v5-mf/v4 忽略）
+  #     refAudioPaths: [/srv/refs/tomori-1.wav, /srv/refs/tomori-2.wav]   # 多参考，优先于 refAudioPath（ref_wavs 与 ref_wav 互斥）
+  #     continuationWav: /srv/refs/tomori-prev.wav   # v5 续写参考音频（服务端路径），必须与 originalText 成对设置
+  #     originalText: 前のセリフです。               # continuation_wav 的逐字文本；成对设置后新文本开头不会自动补 delivery tag 或 [pause]
   #     speed: 1.0                    # Irodori 语速（常态夹紧在 0.92~1.08）；注意未写 speedFactor 时角色的 speed 也会作为 GSV 语速回退值
-  #     numSteps: 40                  # 角色级步数；不填用 tts.irodori.numSteps
+  #     numSteps: 40                  # 角色级步数；不填用 tts.irodori.numSteps（v5-mf 发送时恒为固定 4）
+  #     durationScale: 1.05           # v5 时长倍率：原样发给服务端（服务端算 duration_scale / speed），建议与 speed 只设其一
   #     # 以下也可按角色覆盖（voice 级；speakerKv* 不支持 emotions 条目级覆盖）：
   #     # speakerKvScale: 1.15, speakerKvMinT: 0.9, speakerKvMaxLayers: 0, cfgScaleCaption: 3.0, cfgScaleSpeaker: 5.0
+  #     # v5-rf 还支持 voice 级 cfgScaleText / cfgScaleVoice / cfgScaleStyle / cfgScaleTag / tScheduleMode（v5-mf 忽略 CFG 与 speaker_kv_*，v4 仍走原 v4 字段）
   #     emotions:
   #       - label: 开心喜悦
   #         refAudioPath: /srv/gpt-sovits/refs/tomori-happy.wav   # Irodori 默认 timbreLockMode: normal 下普通句锁定基础参考音，仅 specialScene 换参考音
@@ -270,19 +275,36 @@ tts:
   # Irodori 只读日文：合成文本含假名即视为日文；纯汉字（无假名）句只有在剧本为日文、带 ttsText 或已成功翻译时才送合成，
   # 否则静音并计入结果 tts.nonJapaneseLines / nonJapaneseSpeakers（tts.required: true 时直接报错）。
   # 翻译由 llm.translateForTts（默认 true）控制，不是 tts.translateForTts。
-  # AI 生成的纯中文（有汉字但零假名）beat ttsCaption 会被过滤丢弃（见 docs/tts.md）；纯英文等无汉字 caption 不受该规则拦截，
-  # 但 Irodori 表演描述仍强烈建议写日语。Irodori 无 GSV 那种全局权重状态，所以 concurrency 不会被权重强制降为 1。
+  # AI 生成的纯中文（有汉字但零假名）beat ttsCaption 会被过滤丢弃（仅 v4；v5-mf/v5-rf 走英文 style_caption 分支、不做假名过滤，见 docs/tts.md）。
+  # Irodori 无 GSV 那种全局权重状态，所以 concurrency 不会被权重强制降为 1。
   irodori:
+    variant: v4                    # v4（默认，行内 emoji 规则）| v5-mf（MeanFlow 蒸馏，无 emoji）| v5-rf（标准 RF，无 emoji）；env: OURNOTES_IRODORI_VARIANT
     model: irodori-tts
     responseFormat: wav            # wav / mp3 / ogg；非 wav 会用 ffmpeg 转存
-    numSteps: 40                   # env: OURNOTES_IRODORI_NUM_STEPS
+    numSteps: 40                   # v4/v5-rf 默认 40（v5-rf 且 tScheduleMode: nonuniform 且未显式写 numSteps 时默认 24）；v5-mf 恒发固定 4；env: OURNOTES_IRODORI_NUM_STEPS
+    tScheduleMode: linear          # v5-rf 时间调度模式：linear / sway / nonuniform
     cfgScaleText: 3.0
-    cfgScaleCaption: 3.0
+    cfgScaleCaption: 3.0           # v4 caption CFG；v5-rf 也发送
     cfgScaleSpeaker: 5.0
+    cfgScaleStyle: 3.0             # v5-rf style_caption CFG（v5-mf 不发任何 cfg_scale_*）
+    cfgScaleTag: null              # v5-rf tag CFG；null 时省略（服务端默认 5）
+    cfgScaleVoice: null            # v5-rf voice_caption CFG；null 时省略（服务端默认 3）
+    voiceCaption: ""               # 全局兜底 voice_caption（仅 v5-rf 且无参考音频时发送；角色级 voiceCaption 优先）
+    # durationScale 原样发送给服务端（服务端计算 duration_scale / speed，客户端绝不预先除以 speed）。
+    # 单一来源建议：durationScale 与 speed（或行级 ttsSpeed）优先只设一个；若同时设置，实际时长倍率为 durationScale / speed。
     durationScale: 1.0
-    speakerKvScale: 1.15           # 早期去噪步音色锁定系数（0~3；0 = 请求中省略 speaker_kv_scale，用服务端默认而非显式关闭服务端逻辑）
+    # defaultStyleCaption 是行没有显式 caption 时的兜底 style_caption，与 clarityStyleEnabled 无关（行 caption 为空即用它）。
+    # clarityStyleEnabled 只控制是否给非空 caption 追加按情绪分桶的清晰度短语（高能量桶只加咬字清晰度、不加 moderate pace），
+    # 英文/日文 base 均生效、短语大小写不敏感去重，所有 v5 style_caption 上限 256 token / 1000 字符（按词/分句边界截断）。
+    defaultStyleCaption: ""
+    clarityStyleEnabled: false
+    # numCandidates 保留配置兼容，但 v5 经 HTTP 请求恒发 num_candidates: 1（HTTP 封装只编码 result.audio 第一条音频，2..N 会被丢弃）。
+    numCandidates: 1
+    speakerKvScale: 1.15           # 早期去噪步音色锁定系数（0~3；0 = 请求中省略 speaker_kv_scale）。v4 与有参考音频的 v5-rf 发送；v5-mf 不发送
     speakerKvMinT: 0.9             # 音色 K/V 锁定起止时间步（默认 0.9，仅锁前 10% 粗音色）
     speakerKvMaxLayers: 0          # 可选：限制 K/V 锁定层数（0 = 服务端默认）
+    # 注：loraAdapter 对 v4 与 v5-rf 透传（v5 服务端需设 IRODORI_V5_DISABLE_LORA=0 才会启用 LoRA），v5-mf 不发送 lora_adapter。
+    # v5 的 input 会剥掉全部 emoji（含 ZWJ/VS16/音符 ♪ 等），默认兜底 tag 为 [calm, composed]，所有标签统一小写。
     timbreLockMode: normal         # normal = 常态锁基础参考音色，仅 specialScene 解锁情绪参考；off = 总是允许切换
     specialSceneCfgScaleCaption: 3.6  # specialScene 高潮句提升 caption 引导（同时保持 cfgScaleSpeaker >= 4.5）
     chunkingEnabled: true

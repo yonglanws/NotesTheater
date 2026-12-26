@@ -17,8 +17,11 @@ import {
   UNSAFE_V5_TAG_RE,
   V5_MF_TRANSLATE_RULES,
   V5_MF_VOICE_DIRECTION_RULES,
+  V5_RF_TRANSLATE_RULES,
+  V5_RF_VOICE_DIRECTION_RULES,
   buildV5MfPromptRule,
   defaultV5TagForEmotion,
+  estimateV5CaptionTokens,
   isIrodoriV5,
   isIrodoriV5Mf,
   isIrodoriV5Rf,
@@ -45,20 +48,20 @@ test("isIrodoriV5Mf matches v5 aliases and rejects v4 or unknown variants", () =
 });
 
 test("defaultV5TagForEmotion maps Chinese and English emotions to safe tags", () => {
-  assert.equal(defaultV5TagForEmotion("平静"), "[calm, natural]");
-  assert.equal(defaultV5TagForEmotion("calm"), "[calm, natural]");
+  assert.equal(defaultV5TagForEmotion("平静"), "[calm, composed]");
+  assert.equal(defaultV5TagForEmotion("calm"), "[calm, composed]");
   assert.equal(defaultV5TagForEmotion("开心"), "[cheerful, energetic]");
   assert.equal(defaultV5TagForEmotion("happy"), "[cheerful, energetic]");
   assert.equal(defaultV5TagForEmotion("生气"), "[irritated, firm]");
   assert.equal(defaultV5TagForEmotion("angry"), "[irritated, firm]");
-  assert.equal(defaultV5TagForEmotion("伤心"), "[sad, soft]");
-  assert.equal(defaultV5TagForEmotion("难过"), "[sad, soft]");
-  assert.equal(defaultV5TagForEmotion("sad"), "[sad, soft]");
+  assert.equal(defaultV5TagForEmotion("伤心"), "[dejected, breathy]");
+  assert.equal(defaultV5TagForEmotion("难过"), "[dejected, breathy]");
+  assert.equal(defaultV5TagForEmotion("sad"), "[dejected, breathy]");
   assert.equal(defaultV5TagForEmotion("害羞"), "[shy, hesitant]");
   assert.equal(defaultV5TagForEmotion("shy"), "[shy, hesitant]");
   assert.equal(defaultV5TagForEmotion("惊讶"), "[startled, breathy]");
   assert.equal(defaultV5TagForEmotion("surprised"), "[startled, breathy]");
-  assert.equal(defaultV5TagForEmotion(""), "[calm, natural]");
+  assert.equal(defaultV5TagForEmotion(""), "[calm, composed]");
   assert.deepEqual(
     EMOTION_DEFAULT_V5_TAGS["难过"],
     EMOTION_DEFAULT_V5_TAGS["伤心"],
@@ -91,9 +94,10 @@ test("sanitizeV5TaggedText strips ASMR tags, Chinese brackets, and keeps max 4 s
     sanitizeV5TaggedText("こんにちは", { ensureLeadingTag: false }),
     "こんにちは",
   );
+  // `<soft>` alone is not a delivery tag: delivery tag goes inside `<soft>`.
   assert.equal(
     sanitizeV5TaggedText("<soft>こんにちは</soft>", { emotion: "开心" }),
-    "<soft>こんにちは</soft>",
+    "<soft>[cheerful, energetic] こんにちは</soft>",
   );
 });
 
@@ -224,7 +228,7 @@ test("IrodoriClient.requestBody keeps v4 unchanged and shapes v5-mf for MeanFlow
   assert.equal(v5Body.irodori.ref_wav, "/ref.wav");
   assert.equal(
     v5Body.input,
-    "[choked sob] うっ……",
+    "[choked sob][dejected, breathy] うっ……",
     `non-verbal guard cue: ${v5Body.input}`,
   );
 
@@ -233,7 +237,7 @@ test("IrodoriClient.requestBody keeps v4 unchanged and shapes v5-mf for MeanFlow
     numSteps: 2,
   });
   assert.equal(v5Tagged.input, "[sad] どうしてなの……");
-  assert.equal(v5Tagged.irodori.num_steps, 2, "num_steps <= 4 is preserved");
+  assert.equal(v5Tagged.irodori.num_steps, 4, "v5-mf num_steps is fixed at 4");
 });
 
 test("config.js parses tts.irodori.variant with aliases, env override, and default v4", () => {
@@ -276,7 +280,9 @@ test("config.js parses tts.irodori.variant with aliases, env override, and defau
       });
       assert.equal(cfg.tts.irodori.variant, expected, input);
       if (expected === "v5-rf")
-        assert.equal(cfg.tts.irodori.numSteps, 24, `${input} default numSteps`);
+        assert.equal(cfg.tts.irodori.numSteps, 40, `${input} default numSteps`);
+      if (expected === "v5-mf")
+        assert.equal(cfg.tts.irodori.numSteps, 4, `${input} default numSteps`);
     }
 
     const bad = loadConfig({
@@ -315,7 +321,7 @@ test("translateLines uses v5 tag prompt for v5-mf and emoji prompt for v4, and t
     available: true,
     json: async (msgs) => {
       systems.push(msgs[0].content);
-      return { content: '["[calm, natural] こんにちは"]' };
+      return { content: '["[calm, composed] こんにちは"]' };
     },
   };
   const v5Out = await translateLines({
@@ -327,7 +333,7 @@ test("translateLines uses v5 tag prompt for v5-mf and emoji prompt for v4, and t
     variant: "v5-mf",
     logger: quietLogger(),
   });
-  assert.deepEqual(v5Out, ["[calm, natural] こんにちは"]);
+  assert.deepEqual(v5Out, ["[calm, composed] こんにちは"]);
   assert.ok(systems[0].includes(buildV5MfPromptRule()));
   assert.ok(!systems[0].includes("curated inline emoji"));
 
@@ -366,17 +372,25 @@ test("expanded emotion buckets, Chinese negations, leading scoped tags, and brac
   for (const [keys, tag] of buckets) {
     for (const key of keys) assert.equal(defaultV5TagForEmotion(key), tag, key);
   }
-  assert.equal(defaultV5TagForEmotion("不开心"), "[sad, soft]");
-  assert.equal(defaultV5TagForEmotion("有点不高兴"), "[sad, soft]");
-  assert.equal(defaultV5TagForEmotion("我不生气"), "[calm, natural]");
-  assert.equal(defaultV5TagForEmotion("一点也不害羞"), "[calm, natural]");
+  assert.equal(defaultV5TagForEmotion("不开心"), "[dejected, breathy]");
+  assert.equal(defaultV5TagForEmotion("有点不高兴"), "[dejected, breathy]");
+  assert.equal(defaultV5TagForEmotion("我不生气"), "[calm, composed]");
+  assert.equal(defaultV5TagForEmotion("一点也不害羞"), "[calm, composed]");
 
-  for (const scoped of ["soft", "whisper", "slow", "fast", "forceful"]) {
+  for (const scoped of ["soft", "whisper"]) {
     assert.equal(
       sanitizeV5TaggedText(`<${scoped}>こんにちは</${scoped}>`, {
         emotion: "开心",
       }),
-      `<${scoped}>こんにちは</${scoped}>`,
+      `<${scoped}>[cheerful, energetic] こんにちは</${scoped}>`,
+    );
+  }
+  for (const scoped of ["slow", "fast", "forceful"]) {
+    assert.equal(
+      sanitizeV5TaggedText(`<${scoped}>こんにちは</${scoped}>`, {
+        emotion: "开心",
+      }),
+      `[cheerful, energetic]<${scoped}>こんにちは</${scoped}>`,
     );
   }
   const capped = sanitizeV5TaggedText(
@@ -427,18 +441,18 @@ test("V5 translation and voice-direction rule constants cover tags, Tier-1 event
   assert.equal(buildV5MfPromptRule(), V5_MF_TRANSLATE_RULES);
 });
 
-test("resolveV5StyleCaption keeps ASCII captions and combines or defaults cleanly when clarity is enabled", () => {
+test("resolveV5StyleCaption merges clarity into EN/JP captions when enabled and caps within 256 tokens", () => {
   assert.equal(
     DEFAULT_V5_CLARITY_STYLE_CAPTION,
-    "steady, even delivery at a moderate pace, clear articulation, gentle natural tone",
+    "steady, even delivery at a moderate pace, clear articulation",
   );
   assert.equal(
     resolveV5StyleCaption("  warm, calm delivery  ", { clarityEnabled: false }),
     "warm, calm delivery",
   );
   assert.equal(
-    resolveV5StyleCaption("warm, calm delivery", { clarityEnabled: true }),
-    "warm, calm delivery",
+    resolveV5StyleCaption("warm and friendly delivery", { clarityEnabled: true }),
+    "warm and friendly delivery, steady, even delivery at a moderate pace, clear articulation",
   );
   assert.equal(
     resolveV5StyleCaption("", { clarityEnabled: true }),
@@ -454,17 +468,18 @@ test("resolveV5StyleCaption keeps ASCII captions and combines or defaults cleanl
   const jp = "少し寂しそうに、ゆっくりと語るように話している。";
   const combined = resolveV5StyleCaption(jp, { clarityEnabled: true });
   assert.ok(
-    combined.includes(jp) &&
-      combined.includes(DEFAULT_V5_CLARITY_STYLE_CAPTION),
+    combined.includes(jp) && combined.includes("clear articulation, natural phrasing"),
     combined,
   );
-  assert.ok(combined.length <= 160, combined.length);
+  assert.ok(estimateV5CaptionTokens(combined) <= 256 && combined.length <= 1000);
   const longCombined = resolveV5StyleCaption(jp.repeat(10), {
     clarityEnabled: true,
   });
   assert.ok(
-    longCombined.length <= 160 && !/[,、，\s]$/.test(longCombined),
-    longCombined,
+    longCombined.length <= 1000 &&
+      estimateV5CaptionTokens(longCombined) <= 256 &&
+      !/[,、，\s]$/.test(longCombined),
+    `${longCombined.length} / ${estimateV5CaptionTokens(longCombined)}`,
   );
 });
 
@@ -495,7 +510,7 @@ test("v5 requestBody supports continuation, numCandidates, per-line durationScal
   );
   assert.equal(body.irodori.continuation_wav, "/cont.wav");
   assert.equal(body.irodori.original_text, "前のセリフ。");
-  assert.equal(body.irodori.num_candidates, 3);
+  assert.equal(body.irodori.num_candidates, 1);
   assert.equal(body.irodori.duration_scale, 0.88);
   assert.equal(
     body.irodori.style_caption,
@@ -515,13 +530,11 @@ test("v5 requestBody supports continuation, numCandidates, per-line durationScal
       !("original_text" in onlyContinuation.irodori),
   );
   assert.equal(onlyContinuation.irodori.duration_scale, 1.05);
-  assert.ok(
-    !(
-      "num_candidates" in
-      new IrodoriClient({
-        irodori: { ...baseIrodori, numCandidates: 1 },
-      }).requestBody("こんにちは", voice).irodori
-    ),
+  assert.equal(
+    new IrodoriClient({
+      irodori: { ...baseIrodori, numCandidates: 1 },
+    }).requestBody("こんにちは", voice).irodori.num_candidates,
+    1,
   );
 
   const clarityClient = new IrodoriClient({
@@ -537,11 +550,14 @@ test("v5 requestBody supports continuation, numCandidates, per-line durationScal
       ...voice,
       caption: "warm and clear delivery",
     }).irodori.style_caption,
-    "warm and clear delivery",
+    "warm and clear delivery, clear articulation, natural phrasing",
   );
   const jpStyle = clarityClient.requestBody("こんにちは", voice).irodori
     .style_caption;
-  assert.ok(jpStyle.includes("少し寂しそう") && jpStyle.length <= 160, jpStyle);
+  assert.ok(
+    jpStyle.includes("少し寂しそう") && jpStyle.includes("clear articulation") && jpStyle.length <= 1000,
+    jpStyle,
+  );
 
   const v4 = new IrodoriClient({
     irodori: { ...baseIrodori, variant: "v4", clarityStyleEnabled: true },
@@ -627,8 +643,8 @@ test("end-to-end v5 non-verbal synthesis bypasses v4 emoji normalization in synt
     });
     assert.equal(result.size, 2);
     assert.equal(requests.length, 2);
-    assert.equal(requests[0].input, "[sharp gasp] あっ……");
-    assert.ok(/^\[[^\]]+\] ふぅ……$/.test(requests[1].input), requests[1].input);
+    assert.equal(requests[0].input, "[sharp gasp][startled, breathy] あっ……");
+    assert.equal(requests[1].input, "[soft sigh][calm, composed] ふぅ……");
     assert.ok(
       requests.every((r) => !/\p{Extended_Pictographic}/u.test(r.input)),
     );
@@ -639,7 +655,7 @@ test("end-to-end v5 non-verbal synthesis bypasses v4 emoji normalization in synt
       caption: "泣きそう",
     });
     assert.ok(direct.file);
-    assert.equal(requests[2].input, "[choked sob] うっ……");
+    assert.equal(requests[2].input, "[choked sob][dejected, breathy] うっ……");
   } finally {
     globalThis.fetch = realFetch;
   }
@@ -733,7 +749,7 @@ test("v5-rf requestBody keeps full CFG, schedule mode and num_steps while sharin
     { logger: quietLogger() },
   );
   const defaultBody = rfClient.requestBody("……っ", voice);
-  assert.equal(defaultBody.irodori.num_steps, 24);
+  assert.equal(defaultBody.irodori.num_steps, 40);
   assert.equal(defaultBody.irodori.cfg_scale_text, 2.6);
   assert.equal(defaultBody.irodori.cfg_scale_caption, 3.1);
   assert.equal(defaultBody.irodori.cfg_scale_speaker, 4.8);
@@ -742,12 +758,12 @@ test("v5-rf requestBody keeps full CFG, schedule mode and num_steps while sharin
   assert.equal(defaultBody.irodori.t_schedule_mode, "sway");
   assert.equal(
     defaultBody.irodori.style_caption,
-    `穏やかに話す。 ${DEFAULT_V5_CLARITY_STYLE_CAPTION}`,
+    "穏やかに話す。 clear articulation, natural phrasing",
   );
   assert.equal(defaultBody.irodori.continuation_wav, "/cont.wav");
-  assert.equal(defaultBody.irodori.num_candidates, 2);
-  assert.match(defaultBody.input, /^\[[^\]]+\] /);
-  assert.ok(!("lora_adapter" in defaultBody.irodori));
+  assert.equal(defaultBody.irodori.num_candidates, 1);
+  assert.equal(defaultBody.input, "[choked sob] うっ……");
+  assert.equal(defaultBody.irodori.lora_adapter, "/lora/a.safetensors");
   assert.ok(
     !(
       "cfg_scale_style" in
@@ -796,19 +812,20 @@ test("v5-rf requestBody keeps full CFG, schedule mode and num_steps while sharin
     loraAdapter: "/lora/a.safetensors",
   });
   assert.equal(mfBody.irodori.num_steps, 4);
+  assert.ok(!("lora_adapter" in mfBody.irodori));
   assert.ok(
     !("cfg_scale_style" in mfBody.irodori) &&
       !("t_schedule_mode" in mfBody.irodori),
   );
 });
 
-test("v5-rf shares v5 translation and voice-direction prompts without v4 emoji injection", async () => {
+test("v5-rf uses RF-specific translation/voice-direction prompts without MF model name or v4 emoji injection", async () => {
   const systems = [];
   const llm = {
     available: true,
     json: async (msgs) => {
       systems.push(msgs[0].content);
-      return { content: '["[calm, natural] こんにちは"]' };
+      return { content: '["[calm, composed] こんにちは"]' };
     },
   };
   await translateLines({
@@ -820,19 +837,21 @@ test("v5-rf shares v5 translation and voice-direction prompts without v4 emoji i
     variant: "v5-small",
     logger: quietLogger(),
   });
-  assert.ok(systems[0].includes(V5_MF_TRANSLATE_RULES));
+  assert.ok(systems[0].includes(V5_RF_TRANSLATE_RULES));
+  assert.ok(!systems[0].includes("v5-Small-MF"));
   assert.ok(!systems[0].includes("curated inline emoji"));
 
   const doc = { beats: [{ say: "a", text: "……っ" }] };
   const msgs = buildVoiceDirectionMessages({ doc, ttsVariant: "v5_rf" });
-  assert.ok(msgs[0].content.includes(V5_MF_VOICE_DIRECTION_RULES));
+  assert.ok(msgs[0].content.includes(V5_RF_VOICE_DIRECTION_RULES));
+  assert.ok(!msgs[0].content.includes("v5-Small-MF"));
   assert.match(msgs[1].content, /"ttsText"/);
   const norm = normalizeVoiceDirection({
     raw: { lines: [{ id: "v1", emotion: "伤心", ttsText: "……っ" }] },
     doc,
     ttsVariant: "v5-small",
   });
-  assert.equal(norm.entries[0].ttsText, "[sad, soft] ……っ");
+  assert.equal(norm.entries[0].ttsText, "[dejected, breathy] ……っ");
   assert.ok(!/\p{Extended_Pictographic}/u.test(norm.entries[0].ttsText));
 });
 

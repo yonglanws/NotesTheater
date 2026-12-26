@@ -63,8 +63,9 @@ import {
   sanitizeIrodoriCaption,
 } from "../tts/irodoriControl.js";
 import {
-  V5_MF_VOICE_DIRECTION_RULES,
+  buildV5VoiceDirectionRulesFor,
   isIrodoriV5,
+  normalizeV5SpeechText,
   sanitizeV5TaggedText,
 } from "../tts/irodoriV5.js";
 import {
@@ -4157,7 +4158,7 @@ export const buildVoiceDirectionMessages = ({
         "5. ttsSpeed 常态范围 0.92~1.08（犹豫/低落/温柔放慢 0.92~0.96，急促/激动/慌张加快 1.03~1.08）；仅在 specialScene: true 时可用 0.85~1.18。",
         `6. specialScene 默认 false；整场最多 ${maxSpecial} 句（不超过 15%）设为 true，只留给真正的高潮、爆发、哭泣、喊叫、贴耳低语或回忆闪回句。`,
         "7. 只输出一个 JSON 对象，不要 markdown 或解释。",
-        ...(v5 ? [V5_MF_VOICE_DIRECTION_RULES] : []),
+        ...(v5 ? [buildV5VoiceDirectionRulesFor(ttsVariant)] : []),
       ].join("\n"),
     },
     {
@@ -4246,14 +4247,20 @@ export const normalizeVoiceDirection = ({
     if (!target || matched.has(target.beatIndex)) continue;
 
     const emotion = typeof entry.emotion === "string" ? s(entry.emotion) : "";
+    const v5Tts = isIrodoriV5(ttsVariant);
     const cleanedCaption =
       typeof entry.ttsCaption === "string"
-        ? sanitizeIrodoriCaption(entry.ttsCaption)
+        ? sanitizeIrodoriCaption(
+            entry.ttsCaption,
+            v5Tts ? { variant: ttsVariant } : undefined,
+          )
         : "";
-    const ttsCaption = cleanedCaption
-      ? sanitizeIrodoriCaption(cleanedCaption, { requireKanaForCjk: true })
-      : "";
-    if (cleanedCaption && !ttsCaption) {
+    const ttsCaption = v5Tts
+      ? cleanedCaption
+      : cleanedCaption
+        ? sanitizeIrodoriCaption(cleanedCaption, { requireKanaForCjk: true })
+        : "";
+    if (!v5Tts && cleanedCaption && !ttsCaption) {
       warnings.push({
         code: "nonJapaneseTtsCaption",
         message: `line ${target.id}: dropped non-Japanese ttsCaption "${cleanedCaption}"`,
@@ -4367,7 +4374,9 @@ export const buildDirectorReviewMessages = ({
   config = {},
   actingAudit = null,
   reviewHints = null,
+  ttsVariant = "v4",
 } = {}) => {
+  const v5Tts = isIrodoriV5(ttsVariant);
   const idx = modelIndex(catalog || { models: [] });
   const castObj = doc?.cast || {};
   const castEntriesList = Object.entries(castObj);
@@ -4441,6 +4450,7 @@ export const buildDirectorReviewMessages = ({
           b.focus != null ? `focus=${b.focus}` : "",
           b.emotion ? `tts=${b.emotion}` : "",
           b.ttsCaption ? `cap="${b.ttsCaption}"` : "",
+          b.ttsText ? `ttsText=${JSON.stringify(b.ttsText)}` : "",
           Array.isArray(b.actions) && b.actions.length
             ? `actions=${JSON.stringify(b.actions)}`
             : "",
@@ -4500,6 +4510,11 @@ export const buildDirectorReviewMessages = ({
         "3. 听者反应与留白节制：沉默超过 4 句的台上听者是否需要一个细微 lookAt 或 expression；日常场次是否滥用了 shake/高频切近景；未关闭的 frame/postEffect 是否已收回。",
         "4. 只输出一个 JSON 对象，不要 markdown 或额外解释。",
         '5. 若通过 update 修改台词正文，多行换行统一使用 \\n，严禁用 / 或 " / " 表示换行。',
+        ...(v5Tts
+          ? [
+              "6. 行上的 ttsText 是实际送入 Irodori-TTS v5 的日文朗读串（含英文 [delivery] 标签与 <soft> 等 scoped 标签）。若 fields 改写了 text：可同时给出与 text 内容一致的 fields.ttsText（允许英文 tag/style 描述一致）；若不给出 ttsText，宿主会按新 text 自动重建带标签的 ttsText。只改表情/动作等非台词字段时不要改 text 或 ttsText。",
+            ]
+          : []),
         config?.llm?.systemPrompt || "",
       ]
         .filter(Boolean)
@@ -4609,7 +4624,9 @@ export const applyDirectorReviewPatches = ({
   review,
   catalog = null,
   warnings = [],
+  ttsVariant = "v4",
 } = {}) => {
+  const v5Tts = isIrodoriV5(ttsVariant);
   if (!doc || !Array.isArray(doc.beats)) return { doc, applied: 0 };
   const normalized = normalizeDirectorReviewResult(review);
   if (!normalized.patches.length)
@@ -4630,6 +4647,9 @@ export const applyDirectorReviewPatches = ({
   for (const p of updates) {
     const beat = out.beats[p.beatIndex];
     if (!isObj(beat)) continue;
+    const originalBeatText = normalizeDialogueLineBreaks(
+      stripZeroWidthChars(String(beat.text ?? "")),
+    ).trim();
     const cid = beat.say || beat.action || "";
     const castEntry = cid ? out.cast?.[cid] : null;
     const model =
@@ -4637,7 +4657,7 @@ export const applyDirectorReviewPatches = ({
     let touched = false;
 
     for (const [k, v] of Object.entries(p.fields)) {
-      if (!ALLOWED_PATCH_FIELDS.has(k)) continue;
+      if (!ALLOWED_PATCH_FIELDS.has(k) && !(v5Tts && k === "ttsText")) continue;
       if (k === "text") {
         if (!("say" in beat)) continue;
         const nextText = normalizeDialogueLineBreaks(
@@ -4649,8 +4669,8 @@ export const applyDirectorReviewPatches = ({
         ).trim();
         if (nextText !== prevText) {
           beat.text = nextText;
-          // Only drop cached ttsText when spoken text substantively changed; preserve Irodori emoji ttsText otherwise.
-          if (typeof beat.ttsText === "string" && beat.ttsText)
+          // For v4, drop stale ttsText when spoken text substantively changed (v5 rebuilds or replaces ttsText below).
+          if (!v5Tts && typeof beat.ttsText === "string" && beat.ttsText)
             delete beat.ttsText;
           touched = true;
         } else if (nextText !== String(beat.text ?? "").trim()) {
@@ -4704,16 +4724,59 @@ export const applyDirectorReviewPatches = ({
         beat.actions = cleanActs.slice(0, 2);
         touched = true;
       } else if (k === "ttsCaption") {
-        beat.ttsCaption = sanitizeIrodoriCaption(String(v || ""), {
-          requireKanaForCjk: true,
-        });
+        beat.ttsCaption = v5Tts
+          ? sanitizeIrodoriCaption(String(v || ""), { variant: ttsVariant })
+          : sanitizeIrodoriCaption(String(v || ""), {
+              requireKanaForCjk: true,
+            });
         touched = true;
+      } else if (k === "ttsText") {
+        // Handled after the loop so `text` and `ttsText` key order in `fields` never matters.
+        continue;
       } else if (k === "ttsSpeed") {
         beat.ttsSpeed = clampIrodoriSpeed(v);
         touched = true;
       } else {
         beat[k] = v;
         touched = true;
+      }
+    }
+    if (v5Tts && "say" in beat) {
+      const nextSpoken = normalizeDialogueLineBreaks(
+        stripZeroWidthChars(String(beat.text ?? "")),
+      ).trim();
+      const hasNewTts =
+        Object.prototype.hasOwnProperty.call(p.fields, "ttsText") &&
+        typeof p.fields.ttsText === "string" &&
+        p.fields.ttsText.trim().length > 0;
+      const ensureLeadingTag = !(
+        beat.continuation === true ||
+        (String(beat.continuationWav || "").trim() && beat.originalText)
+      );
+      const rebuildTts = (src) =>
+        normalizeV5SpeechText(src, {
+          caption: beat.ttsCaption || "",
+          emotion: beat.emotion || "",
+          ensureLeadingTag,
+        });
+      if (hasNewTts) {
+        // Director supplied revised ttsText: run v5 sanitizer (preserving valid tags, never losing leading delivery).
+        const cleaned =
+          rebuildTts(p.fields.ttsText) || rebuildTts(nextSpoken);
+        if (cleaned) {
+          if (beat.ttsText !== cleaned) touched = true;
+          beat.ttsText = cleaned;
+        }
+      } else if (nextSpoken !== originalBeatText) {
+        // Director changed text without ttsText: rebuild from new text with beat emotion/tags instead of dropping.
+        const rebuilt = rebuildTts(nextSpoken);
+        if (rebuilt) {
+          if (beat.ttsText !== rebuilt) touched = true;
+          beat.ttsText = rebuilt;
+        } else if (beat.ttsText !== undefined) {
+          delete beat.ttsText;
+          touched = true;
+        }
       }
     }
     if (touched) applied += 1;

@@ -523,6 +523,7 @@ export const createStoryAgentToolkit = ({
       prompt: request?.prompt || "",
       personaMap,
       fix,
+      ttsVariant: config?.tts?.irodori?.variant || "v4",
     });
     const parsed = parseScript(valRes.doc);
     let compilerErrors = [...parsed.errors];
@@ -974,6 +975,7 @@ export const createStoryAgentToolkit = ({
         review: { patches },
         catalog,
         warnings,
+        ttsVariant: config?.tts?.irodori?.variant || "v4",
       });
       state.draft = res.doc;
       state.finalized = false;
@@ -1054,6 +1056,7 @@ export const createStoryAgentToolkit = ({
           review: normalized,
           catalog,
           warnings,
+          ttsVariant: config?.tts?.irodori?.variant || "v4",
         });
         doc = res.doc;
         applied = res.applied;
@@ -1460,6 +1463,7 @@ export const runAgenticStoryGeneration = async ({
     catalog,
     prompt: request?.prompt || "",
     fix: true,
+    ttsVariant: config?.tts?.irodori?.variant || "v4",
   });
   let doc = preVdEval.doc;
   const personaMap = new Map();
@@ -1640,7 +1644,11 @@ export const runAgenticStoryGeneration = async ({
       );
     }
   }
-  alignScriptTtsEmotionsAndCaptions(doc, { prompt: request?.prompt || "" });
+  const alignVariant = config?.tts?.irodori?.variant || "v4";
+  alignScriptTtsEmotionsAndCaptions(doc, {
+    prompt: request?.prompt || "",
+    ttsVariant: alignVariant,
+  });
 
   enforceCameraAndGazeBudgets(doc.beats, {
     maxOnStage: Math.max(
@@ -1655,6 +1663,7 @@ export const runAgenticStoryGeneration = async ({
     prompt: request?.prompt || "",
     personaMap,
     fix: true,
+    ttsVariant: alignVariant,
   });
   doc = finalEval.doc;
   const parsed = parseScript(doc);

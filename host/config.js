@@ -178,13 +178,18 @@ const DEFAULTS = {
     irodori: {
       model: "irodori-tts",
       responseFormat: "wav",
+      // numSteps: v4 default 40; v5-rf default 40 (nonuniform schedule 24 when not explicitly configured);
+      // v5-mf always sends fixed 4. Explicit config/env overrides are respected for RF/v4 (MF still fixed 4 on wire).
       numSteps: 40,
       cfgScaleText: 3,
       cfgScaleCaption: 3,
       cfgScaleSpeaker: 5,
+      // durationScale is sent as-is; the server computes duration_scale / speed (never pre-divide on client).
       durationScale: 1,
       cfgScaleStyle: 3,
       cfgScaleTag: null,
+      cfgScaleVoice: null,
+      voiceCaption: "",
       tScheduleMode: "linear",
       speakerKvScale: 1.15,
       speakerKvMinT: 0.9,
@@ -198,8 +203,12 @@ const DEFAULTS = {
       defaultCaption: "",
       emotionLabels: [],
       variant: "v4",
+      // clarityStyleEnabled appends emotion-bucketed clarity clauses to non-empty v5 style_captions;
+      // defaultStyleCaption is the fallback style_caption used when a line has no explicit caption
+      // (independent of clarityStyleEnabled).
       clarityStyleEnabled: false,
       defaultStyleCaption: "",
+      // numCandidates is clamped/kept for config compatibility; v5 HTTP requests always send num_candidates: 1.
       numCandidates: 1,
     },
     emotion: { enabled: false, labels: [], presets: [] },
@@ -625,6 +634,7 @@ export const loadConfig = ({
       "timbreLockMode",
       "variant",
       "defaultStyleCaption",
+      "voiceCaption",
     ]) {
       if (
         ttsDisk.irodori[key] !== undefined &&
@@ -1442,7 +1452,6 @@ export const loadConfig = ({
   const numStepsConfigured =
     (isObj(ttsDisk.irodori) && ttsDisk.irodori.numSteps !== undefined) ||
     env("OURNOTES_IRODORI_NUM_STEPS") !== undefined;
-  if (irodori.variant === "v5-rf" && !numStepsConfigured) irodori.numSteps = 24;
   irodori.numSteps = Math.max(
     1,
     Math.min(200, Math.round(num(irodori.numSteps, 40))),
@@ -1458,6 +1467,13 @@ export const loadConfig = ({
       : Number.isFinite(Number(rawCfgTag))
         ? Math.max(0, Number(rawCfgTag))
         : null;
+  const rawCfgVoice = irodori.cfgScaleVoice;
+  irodori.cfgScaleVoice =
+    rawCfgVoice === null || rawCfgVoice === undefined || rawCfgVoice === ""
+      ? null
+      : Number.isFinite(Number(rawCfgVoice))
+        ? Math.max(0, Number(rawCfgVoice))
+        : null;
   const tScheduleMode = String(irodori.tScheduleMode || "linear")
     .trim()
     .toLowerCase();
@@ -1469,6 +1485,11 @@ export const loadConfig = ({
     irodori.tScheduleMode = "linear";
   } else {
     irodori.tScheduleMode = tScheduleMode;
+  }
+  if (!numStepsConfigured && irodori.variant === "v5-mf") {
+    irodori.numSteps = 4;
+  } else if (!numStepsConfigured && irodori.variant === "v5-rf") {
+    irodori.numSteps = irodori.tScheduleMode === "nonuniform" ? 24 : 40;
   }
   irodori.durationScale = Math.max(
     0.1,
@@ -1513,6 +1534,7 @@ export const loadConfig = ({
   stringField("defaultCaption", "");
   irodori.clarityStyleEnabled = irodori.clarityStyleEnabled === true;
   stringField("defaultStyleCaption", "");
+  stringField("voiceCaption", "");
   irodori.numCandidates = Math.max(
     1,
     Math.min(16, Math.round(num(irodori.numCandidates, 1))),

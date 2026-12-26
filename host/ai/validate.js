@@ -203,6 +203,7 @@ export const validateAndFixStory = (doc, {
   prompt = "",
   personaMap = null,
   fix = true,
+  ttsVariant = "v4",
 } = {}) => {
   const fixes = [];
   const lookup = catalog ? buildCatalogLookup(catalog) : null;
@@ -214,7 +215,7 @@ export const validateAndFixStory = (doc, {
       if (doc.beats[i] && typeof doc.beats[i] === "object") sanitizeNumericFields(doc.beats[i], i, fixes);
     }
     sanitizeBeatFocusTargets(doc.beats, { fixes });
-    const hygiene = repairActingHygieneInvariants(doc, { catalog, prompt, personaMap });
+    const hygiene = repairActingHygieneInvariants(doc, { catalog, prompt, personaMap, ttsVariant });
     fixes.push(...hygiene.fixes);
 
     const positions = {};

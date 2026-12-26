@@ -29,18 +29,27 @@ tts:
   provider: irodori
   baseUrl: http://192.168.1.10:8088
   irodori:
+    variant: v4                        # v4（默认）| v5-mf | v5-rf（别名 v5 / v5-small -> v5-rf，v5-small-mf -> v5-mf）
     model: irodori-tts                 # 请求体顶层 model（默认 "irodori-tts"）
     responseFormat: wav                # wav | mp3 | ogg；非 wav 会用 ffmpeg 转成 48 kHz WAV 再进缓存/混音
-    numSteps: 40                       # 默认 40
+    numSteps: 40                       # v4/v5-rf 默认 40（v5-rf + nonuniform 且未显式配 numSteps 时默认 24）；v5-mf 恒发固定 4
+    tScheduleMode: linear              # v5-rf 时间调度：linear | sway | nonuniform（v5-mf/v4 不发）
     cfgScaleText: 3.0                  # 默认 3
-    cfgScaleCaption: 3.0               # 默认 3
+    cfgScaleCaption: 3.0               # 默认 3（v4 caption CFG；v5-rf 一并发送）
     cfgScaleSpeaker: 5.0               # 默认 5
-    durationScale: 1.0                 # 默认 1
-    speakerKvScale: 1.15               # 默认 1.15；设为 0（或负数）表示请求里省略 speaker_kv_scale 参数
+    cfgScaleStyle: 3.0                 # 默认 3（v5-rf style_caption CFG）
+    cfgScaleTag: null                  # v5-rf tag CFG；null 省略（服务端默认 5）
+    cfgScaleVoice: null                # v5-rf voice_caption CFG；null 省略（服务端默认 3）
+    voiceCaption: ""                   # 全局兜底 voice_caption（仅 v5-rf 且无参考音频时发送）
+    durationScale: 1.0                 # 默认 1；原样发送，服务端按 duration_scale / speed 计算（客户端不预除 speed）
+    speakerKvScale: 1.15               # 默认 1.15；设为 0（或负数）表示请求里省略 speaker_kv_scale 参数（v5-mf 恒不发）
     speakerKvMinT: 0.9                 # 默认 0.9；仅 speaker_kv_scale > 0 时附带发送
     speakerKvMaxLayers: 0              # 默认 0；仅整数 >0 且 speaker_kv_scale > 0 时发送（0 = 省略该字段）
     timbreLockMode: normal             # normal（默认，普通句锁基础参考音）| off（解锁情绪参考音）
-    specialSceneCfgScaleCaption: 3.6   # 默认 3.6（specialScene 时 cfg_scale_caption 的下限）
+    specialSceneCfgScaleCaption: 3.6   # 默认 3.6（specialScene 时 caption/style CFG 的下限）
+    clarityStyleEnabled: false         # v5：是否给非空 style_caption 追加情绪分桶的清晰度短语
+    defaultStyleCaption: ""            # v5：行无显式 caption 时的兜底 style_caption（与 clarityStyleEnabled 无关）
+    numCandidates: 1                   # 配置保留兼容（1~16）；v5 HTTP 请求恒发 num_candidates: 1
     chunkingEnabled: true              # 默认 true（发 chunking_enabled）
     chunkMinChars: 80                  # 默认 80；>0 时发 chunk_min_chars
     seed: -1                           # 默认 -1；只有整数 >=0 才发送 seed 字段，-1 省略交给服务端随机
@@ -53,6 +62,41 @@ tts:
 - 参考音频、LoRA adapter 目录是 **Irodori 服务端进程能看到的路径**。如果 GSV 和 Irodori 挂载点不同，同一份 `refAudioPath` 在 Irodori 上可能报 `No such file or directory`；这种情况在 `config.yaml` 的 `tts.voices` 里写同名条目、只覆盖 `refAudioPath` / `refAudioPaths` 即可（内联条目按字段覆盖 `voicesFile`）。
 - Irodori **只读日文**（目标语言固定 `ja`，`tts.textLang` 不改变它的目标语言）：非日文剧本默认先用 LLM 把台词翻译成日文（开关是 **`llm.translateForTts`**，默认 `true`，env `OURNOTES_LLM_TRANSLATE`）。`llm.translateForTts` 关闭或翻译后仍不满足行级日文判定的句子，在 `tts.required: false`（默认）时静音跳过并计入 **API 结果 `tts` 报告对象**的 `nonJapaneseLines` / `nonJapaneseSpeakers`（同时打 warn 日志，**不写入顶层 job `warnings`**）；`tts.required: true` 时第一句非日文跳过就会直接抛错让整个任务失败。
 - 行级“算不算日文”的判定比“必须含假名”略宽，纯标点句还有特殊处理：准确公式与边界见[第 5 节](#5-语言与翻译)，caption 的清洗与假名过滤规则见 [`ttsCaption` 清洗与非日文过滤](#ttscaption-清洗与非日文过滤)。
+
+### Irodori v5（`v5-mf` / `v5-rf`）
+
+`tts.irodori.variant` 默认 `v4`，v4 行为完全不变（保留 v4 的 `caption`、最多 2 个白名单行内 emoji、假名过滤、LoRA 与 v4 `speaker_kv_*` 逻辑）。切到 v5 时：
+
+**`v5-mf`（MeanFlow 蒸馏，`Aratako/Irodori-TTS-v5-Small-MF`）**
+- `irodori.num_steps` **恒为固定 `4`**（不管配置或角色写多少，直接发 `4`，不是 `Math.min(4, numSteps)`）。
+- **绝不发送** `voice_caption`、`cfg_scale_*`、`lora_adapter`、`speaker_kv_*`、`t_schedule_mode`。
+- 支持 `input` 标签、`style_caption`、参考音频（`ref_wav`/`ref_wavs`）和续写（`continuation_wav` + `original_text`）。
+
+**`v5-rf`（标准 RF，`Aratako/Irodori-TTS-v5-Small`）**
+- `num_steps` 默认 **`40`**（`config.js`、`requestBody`、YAML 示例一致；当 `t_schedule_mode` / `tScheduleMode` 为 `nonuniform` 且未显式配置 `numSteps` 时默认 `24`，对应上游 `NONUNIFORM_RF_STEPS`）。显式配置的 `numSteps`（1~40）生效。
+- 支持 `voice_caption`（角色/全局 `voiceCaption` -> `irodori.voice_caption`）：**与参考音频互斥**——只要有 `ref_wav` 或 `ref_wavs`，参考音频优先、**绝不同时发送 `voice_caption`**；无参考音频且有 `voice_caption` 时也可正常发起合成（不会被“缺参考音频”拦截）。`v5-rf` 还透传 `cfg_scale_text`、`cfg_scale_caption`、`cfg_scale_speaker`、`cfg_scale_style`、`cfg_scale_tag`（配置非空时）、`cfg_scale_voice`（配置非空时）和 `t_schedule_mode`（`linear`/`sway`/`nonuniform`）。
+- `lora_adapter` 对 `v5-rf` **透传**（只在 `v5-mf` 剥离）。注意 v5 服务端默认 `IRODORI_V5_DISABLE_LORA=1`，需要服务端设 `IRODORI_V5_DISABLE_LORA=0` 才会真正加载 LoRA。
+- `speaker_kv_*`（`speaker_kv_scale`/`speaker_kv_min_t`/`speaker_kv_max_layers`）在 `v5-rf` **有参考音频**且 `speaker_kv_scale > 0` 时透传（服务端 `resolve_speaker_kv_options` 处理）；`v5-mf` 恒不发。
+
+**两个 v5 变体共同的规则**
+- **`num_candidates` 恒为 `1`**：即使配置了 `numCandidates: 4` 或角色 `numCandidates` 大于 1，v5 HTTP 请求也只发 `num_candidates: 1`。原因是 OpenAI 兼容 HTTP 封装只编码 `result.audio`（第一个候选音频），第 2~N 个候选在 HTTP 返回里被直接丢弃，多发步数纯属浪费。缓存键哈希的是实际发送的有效请求体，因此 `numCandidates` 配置在 2~16 之间变动不会改变有效请求、也不会无谓击穿缓存。
+- **`durationScale` 与 `speed`**：客户端**不会**用 `durationScale` 预除 `speed`——服务端在 `app.py` 里自己计算 `duration_scale / speed`（`speed != 1.0` 时）。建议 `durationScale` 与 `speed`（或行级 `ttsSpeed`）**只设其中一个**；若两者同时设置，实际时长倍率即 `durationScale / speed`。
+- **互斥与成对约束**：`ref_wavs` 与 `ref_wav` 互斥（非空 `refAudioPaths` 优先发 `ref_wavs`，否则发 `ref_wav`）；`voice_caption` 与参考音频互斥（ref 优先）；`continuation_wav` 必须与 `original_text` 同时非空才会发送，缺一两者都不发。
+- **标签与 `input` 清洗（`irodoriV5.js`）**：
+  - **剥掉全部 emoji**：所有 `Extended_Pictographic`、`Emoji_Presentation`、`Regional_Indicator`、肤色修饰符、VS16（`U+FE0F`）、keycap 组合符、emoji tag 字符、ZWJ 以及 `♩♪♫♬` 音符全部剥除（刻意**不用** `\p{Emoji}`，以免误伤 ASCII 数字、`#`、`*`）。日文标点 `、` `。` `！` `？` `…` `ー` `〜` `・` 均保留；方括号内的 emoji 也在标签校验前剥掉。v5 提示词明确要求不用 emoji、不把音符转成 emoji，且 `v5-mf` / `v5-rf` 提示词分开构造（`v5-rf` 提示词绝不出现 `v5-Small-MF`、`4 steps`、`without CFG or LoRA`）。v4 的行内 emoji 规则不变。
+  - **标签小写与词表**：所有 `[...]` 内容小写、空白折叠；所有 `<scoped>` 标签名小写。只允许白名单 7 个闭合 scoped 标签（`soft, whisper, emphasis, stress, slow, fast, forceful`），单栈配对，交叉嵌套（如 `<soft><whisper>a</soft></whisper>`）不会产生破 XML。纯数字/无意义标签（`[2026]`、`[123]`）与 ASMR/NSFW 标签剥除；一行最多保留 4 个方括号标签。
+  - **默认/情绪 tag 用 Tier-1 词表**：兜底默认 tag 为 **`[calm, composed]`**（绝不用 `[calm, natural]`）；悲伤类默认 `[dejected, breathy]`（不用裸 `[sad]`/`[sad, soft]`）；`scared` 映射到 `fearful`、`downcast` 映射到 `dejected`、`tired`/`low-energy` 映射到 `weary`。提示词示例只给 `[soft breathy sigh]`、`[laughing]`、`[soft breathy giggle]`、`[soft inhalation]`、`<soft>...</soft>` 等可靠写法，不再给 `[sighs]`/`[laughs]`/`[breath]`/`[soft]`。
+  - **行首 delivery tag 判定与顺序**：只有 delivery 类 `[...]` 或 `<soft>`/`<whisper>` 包裹 delivery tag 才算满足行首 delivery tag；事件/声音 tag（`[pause]`、`[soft breathy sigh]`、`[soft inhalation]`、`[laughing]` 等；`[laughing through speech]` 属于 delivery）以及单独的 `<soft>`/`<slow>`/`<fast>`/`<forceful>` 都不算。规范顺序：声音 tag 在 `<soft>`/`<whisper>` **外**，delivery tag 在 `<soft>`/`<whisper>` **内** 且在 `<slow>`/`<fast>`/`<forceful>` **前**（如 `[soft breathy exhale]<soft>[teasing, breathy]…</soft>`、`[furious, shouting]<forceful>…</forceful>`）。已有合法行首 delivery 不重复前置；乱序（`<slow>[calm]...`、`<soft>[sound][delivery]...`）自动重排；缺 delivery 时在规范槽位补情绪默认 tag。
+  - **舞台提示与未闭合碎片**：清理 `【...】`（含未闭合 `【...` 到行尾）、全角 `（...）`、中文半角 `(轻笑)` 及英文 `(laughs)`/`(sighs)` 舞台提示（已知 vocal cue 映射到 `[soft breathy chuckle]`、`[soft breathy sigh]`、`[soft inhalation]` 等 Tier-1 声音 tag，其余剥除），并清理 `<soft`（缺 `>`）等未闭合尖括号碎片。
+- **续写不自动补行首标签**：当 `continuation_wav` + `original_text` 成对存在时，`ensureLeadingTag` 强制为 `false`（`requestBody`、`synthesize`、`synthesizeStory` 一致，幂等）——新文本是前文的延续，绝不自动前置 delivery tag 或 `[pause]`，但保留新文本里已写的显式标签。`original_text`  transcript 本身应带整句话的 delivery tag。
+- **`defaultStyleCaption` 与 `clarityStyleEnabled` 语义**：
+  - `defaultStyleCaption` 是**行没有显式 caption 时的兜底 `style_caption`**，与 `clarityStyleEnabled` 开关无关：只要行 `caption` 为空且 `defaultStyleCaption` 非空，就用它（两种开关组合都生效）。当行 caption 和 `defaultStyleCaption` 都为空时，`clarityStyleEnabled: true` 回退到默认 calm 清晰度短语，`false` 则省略 `style_caption`。
+  - `clarityStyleEnabled: true` 控制**是否给非空 caption 追加情绪分桶清晰度短语**（`clarityStyleEnabled: false` 时非空 caption 原样保留，仅做 256 token / 1000 字符上限保护）。英文和日文 `base_caption` 都会合并，短语按**大小写不敏感去重**（base 内部与 base/suffix 之间都不会重复出现 `clear articulation`），分桶如下：
+    - 高能量/紧张/愤怒/恐惧/兴奋/惊慌桶（`生气, 愤怒, 激动, 兴奋, 恐惧, 害怕, 紧张, 焦虑` 及对应英文/日文词；也看行 `emotion`）：**只加** `"clear articulation, intelligible diction"`，绝不加 `moderate pace`、`steady, even delivery`、`gentle natural tone`；自定义 `defaultStyleCaption` 里混入的这类冲突短语在该桶也会被滤掉。
+    - sad/weary/soft/whisper 桶：追加 `"clear articulation, natural phrasing"`（不强迫 `moderate pace`）。
+    - calm/neutral 桶：追加 `"steady, even delivery at a moderate pace, clear articulation"`（`DEFAULT_V5_CLARITY_STYLE_CAPTION`）。
+  - 所有 v5 `style_caption` 上限 **256 token（保守估算：CJK 1 字 1 token，ASCII 取 `chars/3.5` 与 `words*1.3` 较大者）且不超过 1000 字符**，超限按分句（`, `）或单词/字符边界截断，绝不截半个英文单词。`sanitizeIrodoriCaption`、配音导演 `ttsCaption`、`alignScriptTtsEmotionsAndCaptions` 与导演终审 `ttsCaption` 在 v5 下都走这个英文 `style_caption` 分支（不写 v4 日文模板、不把 `...` 改成 `。`、不按 120 字硬切）。
+- **导演终审 `ttsText` 一致性**：`buildDirectorReviewMessages` 上下文携带 `b.ttsText` 并在 v5 下提示 `ttsText` 与 `text` 的对应关系；`applyDirectorReviewPatches`（在 v5 下，由 `storyWriter`/`agentTools` 传入 `ttsVariant`）允许 `fields.ttsText`：若导演改了 `text` 且给了 `ttsText`，用 v5 清洗器清洗（保留合法标签）；若改了 `text` 没给 `ttsText`，用该行 `emotion` 等参数经 `normalizeV5SpeechText` 从新 `text` 重建带合法行首标签的 `ttsText`（而不是删掉标签或留过期 `ttsText`）；`text` 未实质改变时原 `ttsText` 不动。v4 下仍保持改 `text` 即 `delete beat.ttsText` 的原行为。
 
 ### 鉴权与网络前提（两个后端通用）
 
@@ -156,7 +200,7 @@ tts:
 
 `voices[]` 允许出现的字段（其它未知字段会被报 `unknown field` warning 并忽略）：
 
-`name`（别名 `characterName`）、`aliases`、`refAudioPath`、`refAudioPaths`、`promptText`、`promptLang`、`gptWeightsPath`、`sovitsWeightsPath`、`loraAdapter`、`caption`、`speed`、`numSteps`、`speakerKvScale`、`speakerKvMinT`、`speakerKvMaxLayers`、`cfgScaleCaption`、`cfgScaleSpeaker`、`speedFactor`、`temperature`、`topK`、`topP`、`repetitionPenalty`、`fragmentInterval`、`emotions`。
+`name`（别名 `characterName`）、`aliases`、`refAudioPath`、`refAudioPaths`、`promptText`、`promptLang`、`gptWeightsPath`、`sovitsWeightsPath`、`loraAdapter`、`caption`、`speed`、`numSteps`、`speakerKvScale`、`speakerKvMinT`、`speakerKvMaxLayers`、`cfgScaleCaption`、`cfgScaleSpeaker`、`voiceCaption`、`continuationWav`、`originalText`、`numCandidates`、`durationScale`、`cfgScaleText`、`cfgScaleVoice`、`cfgScaleStyle`、`cfgScaleTag`、`tScheduleMode`、`speedFactor`、`temperature`、`topK`、`topP`、`repetitionPenalty`、`fragmentInterval`、`emotions`。
 
 数值字段范围（越界会产生校验报错/规范化处理）：
 
@@ -164,22 +208,27 @@ tts:
 | --- | --- | --- |
 | `speedFactor` | `0.5` ~ `2` | GSV 主语速字段；Irodori 也会在没有 `speed` 时经回退链用到它 |
 | `speed` | `0.25` ~ `4` | Irodori 语速字段；**但未写 `speedFactor` 时也会回退进 GSV 的 `speed_factor`**（见下） |
-| `numSteps` | 整数 `1` ~ `200` | Irodori `num_steps`（`>0` 才发，否则回退 `tts.irodori.numSteps`） |
-| `speakerKvScale` | `0` ~ `3` | **仅角色级**有效；`>0` 时发 `speaker_kv_scale`，设 `0` 是**请求省略该参数、用服务端默认**（不是向服务端发显式关闭指令） |
-| `speakerKvMinT` | `0` ~ `1` | **仅角色级**有效；仅在 `speaker_kv_scale > 0` 时发送 |
-| `speakerKvMaxLayers` | 整数 `0` ~ `64` | **仅角色级**有效；仅在 `speaker_kv_scale > 0` 且为整数 `>0` 时发送 |
+| `numSteps` | 整数 `1` ~ `200` | Irodori `num_steps`（`>0` 才发，否则回退 `tts.irodori.numSteps`；`v5-mf` 发送恒为 `4`，`v5-rf` 默认 `40`） |
+| `speakerKvScale` | `0` ~ `3` | `>0` 时发 `speaker_kv_scale`，设 `0` 是**请求省略该参数、用服务端默认**（不是向服务端发显式关闭指令）；v4 走原逻辑，v5 仅 `v5-rf` 有参考音频时发送（v4 只读角色 `v` 上的值） |
+| `speakerKvMinT` | `0` ~ `1` | 仅在 `speaker_kv_scale > 0` 时发送 |
+| `speakerKvMaxLayers` | 整数 `0` ~ `64` | 仅在 `speaker_kv_scale > 0` 且为整数 `>0` 时发送 |
 | `cfgScaleCaption` / `cfgScaleSpeaker` | `0` ~ `10` | Irodori `cfg_scale_caption` / `cfg_scale_speaker`；**角色级和情绪/预设条目都支持**覆盖 |
+| `cfgScaleText` / `cfgScaleVoice` / `cfgScaleStyle` / `cfgScaleTag` | `0` ~ `10` | `v5-rf` 对应 `cfg_scale_*` 覆盖（`cfgScaleTag`/`cfgScaleVoice` 仅在有限数值时发送；`v5-mf` 不发 CFG，v4 不读这些新增字段） |
+| `numCandidates` | 整数 `1` ~ `16` | 配置接受，但 v5 HTTP 恒发 `num_candidates: 1`（HTTP 封装只返回第一个候选音频） |
+| `durationScale` | `0.1` ~ `10` | v5 `duration_scale` 覆盖（原样发送，服务端算 `duration_scale / speed`；v4 仍只用 `tts.irodori.durationScale`） |
 | `temperature` | `0` ~ `2` | **仅 GPT-SoVITS** 有效（Irodori 请求体不发送采样温度） |
 | `topK` | 整数 `1` ~ `100` | 仅 GPT-SoVITS |
 | `topP` | `0` ~ `1` | 仅 GPT-SoVITS |
 | `repetitionPenalty` | `0.5` ~ `2` | 仅 GPT-SoVITS |
 | `fragmentInterval` | `0` ~ `2` | 仅 GPT-SoVITS |
 
+非数值可选字段：`voiceCaption`（字符串；仅 `v5-rf` 无参考音频时作为 `voice_caption` 发送）、`continuationWav` 与 `originalText`（字符串；v5 续写对，必须成对存在，否则角色条目两者一起忽略并告警）、`tScheduleMode`（`linear`/`sway`/`nonuniform`，非法值告警忽略；`v5-rf` 发送为 `t_schedule_mode`）。这些字段连同 `cfgScaleText` 等在 `emotions[]` 条目中也允许并可通过 `VoiceBook.resolveFor` 的 `pick` 覆盖角色值（`speakerKv*` 仍只读角色级，保持不变）。
+
 `emotions[]`（或全局 `tts.emotion.presets[]`）允许出现的字段（`EMOTION_KEYS`）：
 
-`label`（别名 `emotion`）、`refAudioPath`、`refAudioPaths`、`promptText`、`promptLang`、`loraAdapter`、`caption`、`speed`、`numSteps`、`cfgScaleCaption`、`cfgScaleSpeaker`、`speedFactor`、`temperature`、`topK`、`topP`、`repetitionPenalty`、`fragmentInterval`。
+`label`（别名 `emotion`）、`refAudioPath`、`refAudioPaths`、`promptText`、`promptLang`、`loraAdapter`、`caption`、`speed`、`numSteps`、`cfgScaleCaption`、`cfgScaleSpeaker`、`voiceCaption`、`continuationWav`、`originalText`、`numCandidates`、`durationScale`、`cfgScaleText`、`cfgScaleVoice`、`cfgScaleStyle`、`cfgScaleTag`、`tScheduleMode`、`speedFactor`、`temperature`、`topK`、`topP`、`repetitionPenalty`、`fragmentInterval`。
 
-**情绪条目明确不支持** `gptWeightsPath` / `sovitsWeightsPath`（GSV 权重只在角色级切换，不会按情绪切权重），也**不支持** `speakerKvScale` / `speakerKvMinT` / `speakerKvMaxLayers`（这三个只读角色 `v` 上的值）。
+**情绪条目明确不支持** `gptWeightsPath` / `sovitsWeightsPath`（GSV 权重只在角色级切换，不会按情绪切权重）；`speakerKvScale` / `speakerKvMinT` / `speakerKvMaxLayers` 也**不支持**按情绪覆盖（`resolveFor` 只读角色 `v` 上的值）。
 
 | 常用字段 | 必填 | 精确说明与回退 |
 | --- | --- | --- |
@@ -326,7 +375,9 @@ tts:
 | `ttsText.js` 的 `alignScriptTtsEmotionsAndCaptions` | hygiene 自动修复（`validateAndFixStory` → `repairActingHygieneInvariants`） | 先以 `{ requireKanaForCjk: true }` 清洗；被清空的非空 `beat.ttsCaption` 直接 `delete`（不写 warning，计入 `updated`），随后回退到音色 `fallbackCaption` 或省略 |
 | `tts.js` 的 `VoiceBook.resolveFor` 与 `IrodoriClient.requestBody` | TTS 发送组装与出口最后防线 | 行级 `rawLineCaption`、`fallbackCaption` 与出口 `voice.caption` 全部过 `{ requireKanaForCjk: true }`；全空时请求 JSON **省略 `irodori.caption` 键** |
 
-因此：
+**v5 分支差异**：当 `tts.irodori.variant` 为 `v5-mf` / `v5-rf` 时，上表各点（含 `storyWriter` 的 `normalize`）都把 `ttsVariant` 传给 `sanitizeIrodoriCaption` 的 v5 分支——输出目标是**英文 `style_caption`**（日文也可保留），**不做假名要求/中文无假名过滤**、不报 `nonJapaneseTtsCaption`、不把 `...` 改成 `。`、不按 120 字 / 4 日文分句硬切，只剥离身份音色词、emoji 与方括号标签并按 256 token / 1000 字符做分句/单词边界截断。`alignScriptTtsEmotionsAndCaptions` 在情绪冲突改写时也写英文 `style_caption`（如 `tense, firm delivery with clear articulation`），不写日文模板。v4（默认）上表逐字不变。
+
+因此（v4 规则）：
 - 手写在 `voices.yaml` / `tts.voices` 里的 `caption`（以及 `defaultCaption`、`promptText` 回退）若含汉字但零假名，同样会被 TTS 发送链清掉（省略 `caption` 键走纯参考音）；纯英文（不含汉字）或带假名的日文固定 `caption` 仍会保留。
 - 假名过滤只针对 Irodori `caption`，不影响中文 `emotion` 标签（情绪标签靠 `voices[].emotions` / `presets` 的中文 `label` 匹配）、不影响 `ttsText` 正文、也不影响 GSV 的 `promptText`。
 - 某行的 AI `ttsCaption` 被丢弃后，这行不会因此静音，也不会丢掉音色：它优先退回清洗后仍非空的 `fallbackCaption`（情绪 `caption` → 角色 `caption` → 角色 `promptText` → `tts.irodori.defaultCaption`），若全部为空则不传 `caption`，并继续沿用该行的 `emotion` 标签和语速设置。
@@ -444,7 +495,7 @@ API 同步/异步结果与 `.story.json`（API 写的任务 story 包装文件�
 合成结果按 key 缓存在磁盘 `paths.cache/tts/` 下，缓存键为 SHA-256 摘要，两个 provider 的键空间不同、绝不互相覆盖：
 
 - **GPT-SoVITS**：key 包含 provider 标识、朗读文本 `text`、解析后的音色标识 `voice.key`、目标语言 `textLang`（这里是计算出的目标语言 `to`）、`promptLang`，以及 GSV 全局采样相关参数。改参考音频、权重、`promptText`、语速、采样参数或台词文本都会生成新 key。
-- **Irodori**：key 包含 `provider: "irodori"`、规范化后的朗读文本 `normalizedText`、`voice.key`（解析后的参考音频/LoRA/参数标识）以及整个 `irodori` 配置对象（含 `cfgScale*`、`numSteps`、`seed`、`timbreLockMode` 相关结果、`responseFormat` 等）。修改 `tts.irodori` 参数、`caption`、`loraAdapter`、参考音频或正文规范化规则都会生成新 key。
+- **Irodori**：key 是对 `{ provider: "irodori", variant: String(tts.irodori.variant || "v4"), body }` 做 SHA-256，其中 `body` 就是 `requestBody` 实际要发送给 `/v1/audio/speech` 的完整 JSON（顶层 `model`/`input`/`response_format`/`speed` 与 `irodori` 子对象）。因此解析后的 `style_caption`、实际发送的 `voice_caption`（MF 或有参考音时省略）、`variant`、`model`、`num_steps`、`duration_scale`、`speed`、`t_schedule_mode`、实际发送的 `cfg_scale_*`/`speaker_kv_*`/`lora_adapter`、参考音频（`ref_wav`/`ref_wavs`）、续写对 `continuation_wav`/`original_text` 以及清洗后的 `input` 文本全部参与哈希；任何改变线上请求体的参数或正文变化都会产生新 key，而不影响实际请求的无关配置漂移（如 v5 `numCandidates` 在 >1 间调整）不会无谓击穿缓存。`seed: -1`（随机种子）本来就不写入 `body`，因此随机种子配置仍可命中确定性缓存。
 
 想强制清空重算，直接删除 `cache/tts/`（或自定义 `paths.cache` 下的 `tts` 子目录）即可。非 `wav` 的 Irodori `responseFormat` 在缓存前已用 ffmpeg 转成 48 kHz WAV。
 

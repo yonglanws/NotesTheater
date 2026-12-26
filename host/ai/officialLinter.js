@@ -690,7 +690,7 @@ const isZeroTimeActionBeat = (beat) =>
 const hasExtraActionDirective = (beat) =>
   "lookAt" in beat || "angle" in beat || "move" in beat || "zoom" in beat || "brightness" in beat;
 
-export const repairActingHygieneInvariants = (doc, { catalog = null, prompt = "", personaMap = null } = {}) => {
+export const repairActingHygieneInvariants = (doc, { catalog = null, prompt = "", personaMap = null, ttsVariant = "v4" } = {}) => {
   if (!doc || !Array.isArray(doc.beats)) return { fixedCount: 0, fixes: [] };
   const fixes = [];
 
@@ -804,7 +804,7 @@ export const repairActingHygieneInvariants = (doc, { catalog = null, prompt = ""
     }
   }
 
-  const ttsRes = alignScriptTtsEmotionsAndCaptions(doc, { prompt });
+  const ttsRes = alignScriptTtsEmotionsAndCaptions(doc, { prompt, ttsVariant });
   if (ttsRes.updated > 0 || ttsRes.strippedZwc > 0 || ttsRes.specialSceneDemoted > 0) {
     fixes.push(`tts: aligned ${ttsRes.updated} beat(s), stripped ${ttsRes.strippedZwc} zwc, demoted ${ttsRes.specialSceneDemoted} specialScene`);
   }

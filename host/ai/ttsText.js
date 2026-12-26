@@ -3,6 +3,7 @@
 // Ported from MSST `ttsText.ts` + `dialogueLinter.ts` parenthetical leak helpers.
 
 import { sanitizeIrodoriCaption, capSpecialScenes } from "../tts/irodoriControl.js";
+import { isIrodoriV5 } from "../tts/irodoriV5.js";
 import { classifyLineTone, inferDramaticContext } from "./actingSemantics.js";
 
 // Strip zero-width spaces / BOM / word-joiner / soft-hyphen while preserving ZWJ (\u200D) and VS16 (\uFE0F) for emoji.
@@ -125,9 +126,16 @@ export const repairSpokenStageDirections = (text) => {
 const NEGATIVE_CAPTION_RE = /哽咽|哭|委屈|低落|难过|悲伤|怒|愤怒|冷硬|咬牙|颤抖/i;
 const HAPPY_CAPTION_RE = /欢快|开心|轻快|明朗|灿烂|雀跃|兴奋|鼻歌|楽しそう|嬉しそう|朗らか/i;
 const HUMMING_OR_MUSICAL_RE = /[♪♫]|啦啦|哼歌|鼻歌/;
+const EN_NEGATIVE_CAPTION_RE = /sad|sorrow|tearful|teary|cry(?:ing)?|somber|melanchol|angry|furious|trembl|choked|dejected|grief|upset|sobbing|tense/i;
+const EN_HAPPY_CAPTION_RE = /happy|cheerful|bright|joy|lively|upbeat|playful|warm|smiling|bubbly|sunny|cheery/i;
 
-export const alignScriptTtsEmotionsAndCaptions = (doc, { prompt = "" } = {}) => {
+export const alignScriptTtsEmotionsAndCaptions = (doc, { prompt = "", ttsVariant = "v4" } = {}) => {
   if (!doc || !Array.isArray(doc.beats)) return { updated: 0, strippedZwc: 0, specialSceneDemoted: 0 };
+  const v5 = isIrodoriV5(ttsVariant);
+  const negCaptionMatch = (cap) =>
+    v5 ? NEGATIVE_CAPTION_RE.test(cap) || EN_NEGATIVE_CAPTION_RE.test(cap) : NEGATIVE_CAPTION_RE.test(cap);
+  const happyCaptionMatch = (cap) =>
+    v5 ? HAPPY_CAPTION_RE.test(cap) || EN_HAPPY_CAPTION_RE.test(cap) : HAPPY_CAPTION_RE.test(cap);
   const dramatic = inferDramaticContext({ prompt, beats: doc.beats });
   let updated = 0;
   let strippedZwc = 0;
@@ -159,7 +167,9 @@ export const alignScriptTtsEmotionsAndCaptions = (doc, { prompt = "" } = {}) => 
     const prev = prevBySpeaker.get(speaker) || null;
     let emotion = typeof beat.emotion === "string" ? beat.emotion.trim() : "";
     let caption = typeof beat.ttsCaption === "string"
-      ? sanitizeIrodoriCaption(beat.ttsCaption, { requireKanaForCjk: true })
+      ? (v5
+          ? sanitizeIrodoriCaption(beat.ttsCaption, { variant: ttsVariant })
+          : sanitizeIrodoriCaption(beat.ttsCaption, { requireKanaForCjk: true }))
       : "";
     if (typeof beat.ttsCaption === "string" && beat.ttsCaption && !caption) {
       // Cleared non-Japanese caption: drop it so synthesis falls back to voice/emotion fallbackCaption (or omits).
@@ -175,7 +185,7 @@ export const alignScriptTtsEmotionsAndCaptions = (doc, { prompt = "" } = {}) => 
     }
 
     // 2. Override stale happy/warm/negative mismatches (e.g. 生气 on a cheerful humming line, or 开心 on angry/sad line).
-    const isHummingOrHappyCaption = (HUMMING_OR_MUSICAL_RE.test(text) || (caption && HAPPY_CAPTION_RE.test(caption))) && !tone.angry && !tone.sad;
+    const isHummingOrHappyCaption = (HUMMING_OR_MUSICAL_RE.test(text) || (caption && happyCaptionMatch(caption))) && !tone.angry && !tone.sad;
     if ((emotion === "生气" || emotion === "愤怒" || emotion === "悲伤" || emotion === "难过" || emotion === "低落") && isHummingOrHappyCaption) {
       emotion = "开心";
       beat.emotion = emotion;
@@ -194,12 +204,20 @@ export const alignScriptTtsEmotionsAndCaptions = (doc, { prompt = "" } = {}) => 
 
     // 3. Reconcile contradictory ttsCaption against emotion/line tone.
     if (caption) {
-      if ((emotion === "开心" || tone.isPositive) && NEGATIVE_CAPTION_RE.test(caption) && !tone.sad && !tone.angry) {
-        caption = tone.lightTease ? "軽快で、少し茶化すように" : "自然で柔らかく";
+      if ((emotion === "开心" || tone.isPositive) && negCaptionMatch(caption) && !tone.sad && !tone.angry) {
+        caption = v5
+          ? (tone.lightTease
+              ? "playful, teasing delivery with a light rhythm, clear articulation"
+              : "natural, warm delivery with clear articulation")
+          : (tone.lightTease ? "軽快で、少し茶化すように" : "自然で柔らかく");
         beat.ttsCaption = caption;
         updated += 1;
-      } else if ((tone.angry || tone.sad) && HAPPY_CAPTION_RE.test(caption)) {
-        caption = tone.angry ? "やや速めのテンポで" : "低めの声で、ゆっくり";
+      } else if ((tone.angry || tone.sad) && happyCaptionMatch(caption)) {
+        caption = v5
+          ? (tone.angry
+              ? "tense, firm delivery with clear articulation"
+              : "quiet, subdued delivery, natural phrasing")
+          : (tone.angry ? "やや速めのテンポで" : "低めの声で、ゆっくり");
         beat.ttsCaption = caption;
         updated += 1;
       } else if (caption !== beat.ttsCaption) {

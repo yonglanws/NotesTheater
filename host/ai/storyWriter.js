@@ -59,6 +59,7 @@ import {
   repairSpokenStageDirections,
 } from "./ttsText.js";
 import { validateAndFixStory } from "./validate.js";
+import { isIrodoriV5 } from "../tts/irodoriV5.js";
 import {
   buildLocalizedDirectorReviewHints,
   runPhase1Exploration,
@@ -461,9 +462,12 @@ const normalize = (raw, { catalog, request, config }) => {
           else delete b.ttsText;
         }
         if (typeof b.ttsCaption === "string") {
-          const clean = sanitizeIrodoriCaption(b.ttsCaption, {
-            requireKanaForCjk: true,
-          });
+          const v5Variant = config?.tts?.irodori?.variant || "v4";
+          const clean = isIrodoriV5(v5Variant)
+            ? sanitizeIrodoriCaption(b.ttsCaption, { variant: v5Variant })
+            : sanitizeIrodoriCaption(b.ttsCaption, {
+                requireKanaForCjk: true,
+              });
           if (clean) b.ttsCaption = clean;
           else delete b.ttsCaption;
         }
@@ -1792,11 +1796,13 @@ const generateStaged = async ({
         : null;
       if (p) personaMap.set(cid, p);
     }
+    const ttsVariantForReview = config.tts?.irodori?.variant || "v4";
     const validated = validateAndFixStory(vd.doc, {
       catalog,
       prompt: request.prompt || "",
       personaMap,
       fix: true,
+      ttsVariant: ttsVariantForReview,
     });
     let finalDoc = validated.doc;
     let finalScript = vd.script;
@@ -1823,6 +1829,7 @@ const generateStaged = async ({
             config,
             actingAudit: validated.audit,
             reviewHints,
+            ttsVariant: ttsVariantForReview,
           }),
           "director-review",
         );
@@ -1832,6 +1839,7 @@ const generateStaged = async ({
           review: drRaw,
           catalog,
           warnings: stageWarnings,
+          ttsVariant: ttsVariantForReview,
         });
         finalDoc = drApplied.doc;
         directorReview = drApplied.review || null;
@@ -1841,6 +1849,7 @@ const generateStaged = async ({
             prompt: request.prompt || "",
             personaMap,
             fix: true,
+            ttsVariant: ttsVariantForReview,
           });
           finalDoc = postFix.doc;
         }

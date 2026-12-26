@@ -5,6 +5,8 @@
 //   - clampIrodoriSpeed: clamps delivery speed to [0.92, 1.08] normal / [0.85, 1.18] specialScene
 //   - capSpecialScenes: enforces a deterministic <= 15% special-scene budget across dialogue lines
 
+import { capV5StyleCaption, isIrodoriV5, stripV5Emoji } from "./irodoriV5.js";
+
 export const IRODORI_NORMAL_SPEED_MIN = 0.92;
 export const IRODORI_NORMAL_SPEED_MAX = 1.08;
 export const IRODORI_SPECIAL_SPEED_MIN = 0.85;
@@ -55,7 +57,27 @@ const IDENTITY_PATTERNS = [
  * Strip speaker-identity, age, gender, and base-timbre terms from an Irodori delivery caption,
  * and cap its length/clause count so conditioning stays focused on prosody and emotion.
  */
-export const sanitizeIrodoriCaption = (caption, { maxChars = 120, maxClauses = 4, requireKanaForCjk = false } = {}) => {
+export const sanitizeIrodoriCaption = (caption, { maxChars = 120, maxClauses = 4, requireKanaForCjk = false, variant = "v4", v5 = false } = {}) => {
+  // v5 branch: English (or Japanese) `style_caption`. Never convert `...` to Japanese periods, never require
+  // kana, and never hard-cut at 120 chars — cap at 256 tokens / 1000 chars on clause/word boundaries.
+  if (v5 || isIrodoriV5(variant)) {
+    let v5Out = stripV5Emoji(String(caption ?? "")).replace(/\r\n?/g, " ").trim();
+    if (!v5Out) return "";
+    for (const re of IDENTITY_PATTERNS) {
+      v5Out = v5Out.replace(re, " ");
+    }
+    v5Out = v5Out
+      .replace(/\[[^\]]*\]/g, " ")
+      .replace(/\s+/g, " ")
+      .replace(/\s+([,;!?])/g, "$1")
+      .replace(/([,;])\s+/g, "$1 ")
+      .replace(/([,;]){2,}/g, "$1")
+      .replace(/^[\s,，;；、。]+/u, "")
+      .replace(/[\s,，;；]+$/u, "")
+      .trim();
+    return capV5StyleCaption(v5Out);
+  }
+
   let out = String(caption ?? "").replace(/\r\n?/g, " ").trim();
   if (!out) return "";
 
