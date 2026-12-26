@@ -434,8 +434,8 @@ API 同步/异步结果与 `.story.json`（API 写的任务 story 包装文件�
   "tts": {
     "enabled": true, "lines": 24, "voiced": 24,
     "voices": { "高松灯": 18, "长崎素世": 6 },
-    "fallbackLines": 0, "silentLines": 0, "failedLines": 0, "nonJapaneseLines": 0,
-    "fallbackSpeakers": [], "silentSpeakers": [], "failedSpeakers": [], "nonJapaneseSpeakers": []
+    "fallbackLines": 0, "silentLines": 0, "failedLines": 0, "nonJapaneseLines": 0, "thoughtSilentLines": 0,
+    "fallbackSpeakers": [], "silentSpeakers": [], "failedSpeakers": [], "nonJapaneseSpeakers": [], "thoughtSilentSpeakers": []
   }
 }
 ```
@@ -446,6 +446,7 @@ API 同步/异步结果与 `.story.json`（API 写的任务 story 包装文件�
 - `fallbackLines > 0`：有角色没匹配到命名音色、用了默认音色；看 `fallbackSpeakers`。
 - `failedLines > 0`：请求失败且重试耗尽（在 `tts.required: false` 下）；看 `failedSpeakers` 和宿主 warn 日志。
 - `nonJapaneseLines > 0`：Irodori 下行未通过 `japaneseLine` 门而被跳过；看 `nonJapaneseSpeakers`，检查 `llm.translateForTts` 或源句语言。
+- `thoughtSilentLines`（及 `thoughtSilentSpeakers`）：**主动静默的心声/闭嘴行数**——`thought: true`（内心独白，除非同时显式写了 `ignoreLipSync: false`）、`ignoreLipSync: true` 或纯标点/空白无朗读字母数字的行在选行阶段就不送翻译和 TTS 合成（共享谓词 `isSilentTalkBeat`，与 `script.js` 写 `IgnoreLipSync: 1` 完全一致），不进 `voices` Map、不挂 `VoiceIDs`/`airlipsync_voice`。这些行属于预期静音，**不计入 `silentLines`（缺参考音频）或 `failedLines`**，也不触发失败告警（只打 info 汇总日志）。
 
 ## 7. 缓存
 
